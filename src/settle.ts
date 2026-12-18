@@ -26,6 +26,8 @@ export type Row = ChangeRef & { value: string | null };
 export type Change = ChangeRef & {
   /** Changes are applied lowest first. */
   order: number;
+  /** When it was made, on that device's clock. For showing only: no rule depends on it. */
+  at?: number;
   rows: { key: string; value: string | null }[];
 };
 
@@ -39,7 +41,7 @@ export type Item = {
   /** Rows edited since the last change, with what they held before. */
   unsaved: Map<string, Row | undefined>;
   /** What every applied change replaced, oldest first, so it can be taken back. */
-  applied: (ChangeRef & { order: number; key: string; before: Row | undefined })[];
+  applied: (ChangeRef & { order: number; at?: number; key: string; before: Row | undefined })[];
   /** Changes this device knows but doesn't have in its rows. */
   aside: Map<string, Change>;
   /** Other devices' versions that this one hasn't followed. */
@@ -308,6 +310,7 @@ function switchTo(device: Device, item: Item, target: Head, isAnswer: boolean): 
       deviceId: undo.deviceId,
       number: undo.number,
       order: undo.order,
+      at: undo.at,
       rows: [],
     };
     into.set(id, change);
@@ -319,10 +322,10 @@ function switchTo(device: Device, item: Item, target: Head, isAnswer: boolean): 
   const ordered = [...again.values()].sort(
     (a, b) => a.order - b.order || (a.deviceId < b.deviceId ? -1 : 1),
   );
-  for (const { deviceId, number, order, rows } of ordered) {
+  for (const { deviceId, number, order, at, rows } of ordered) {
     item.aside.delete(changeId({ deviceId, number }));
     for (const { key, value } of rows) {
-      item.applied.push({ deviceId, number, order, key, before: item.rows.get(key) });
+      item.applied.push({ deviceId, number, order, at, key, before: item.rows.get(key) });
       item.rows.set(key, { value, deviceId, number });
     }
   }

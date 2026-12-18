@@ -11,6 +11,15 @@ Encrypted sync for SQLite apps. Public and MIT licensed.
 - **Tests** use no network and no sleeps. Random tests use fixed seeds.
 - Imports inside `src/` end in `.js`.
 
+## The layers
+
+`recording.ts` and `triggers.ts` note what changed, `pack.ts` turns it into changes, `folder.ts` and `files.ts` write them, `read.ts` and `apply.ts` take in the others', and `sync.ts` runs these one round at a time.
+
+- **A missing, damaged or old file says nothing.** It is tried again, and never counts as a delete.
+- **A file is stored before the change that uses it.**
+- **A crash at any point loses nothing:** local state moves on only after storage was written.
+- Only `keys.ts` touches encryption, and no readable text or unscrambled file name goes to storage.
+
 ## The conflict rules (`src/settle.ts`)
 
 These must stay true. `tests/settle.test.ts` checks them with random devices.

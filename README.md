@@ -2,7 +2,7 @@
 
 Encrypted sync for SQLite apps, through storage your users already have. It asks before replacing anything.
 
-> **Early. Don't rely on it yet.** So far only the conflict rules exist: nothing is recorded, encrypted or stored yet. Everything may change, including the file format.
+> **Early. Don't rely on it yet.** Devices can record, encrypt and copy changes through a storage kept in memory for tests. No real storage service works yet, and nothing asks the user to settle a conflict yet. Everything may change, including the file format.
 
 ## The idea
 
@@ -24,6 +24,17 @@ You describe your data once: which tables sync, what counts as one item, and wha
 | Never conflicts | Logs, where entries are only added |
 
 knapsync notices changes, encrypts and sends them, finds conflicts, and hands your app the question. Your app draws the screen.
+
+## Using it
+
+```ts
+const sync = createSync({ database, files, kinds, fileTable });
+await sync.setUp("My laptop"); // starts noting changes
+sync.connect(storage, await keysFromCode(code));
+await sync.round();
+```
+
+`database` runs SQL in one transaction, `files` keeps your app's files by fingerprint, and `storage` can list, read, write and delete. To add a service, write a `SyncStorage` and run `STORAGE_CHECKS` from `knapsync/testing` against it.
 
 ## What it won't do
 

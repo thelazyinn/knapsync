@@ -21,6 +21,11 @@
       "knapsync-source": "./src/index.ts",
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"
+    },
+    "./testing": {
+      "knapsync-source": "./src/testing.ts",
+      "types": "./dist/testing.d.ts",
+      "import": "./dist/testing.js"
     }
   },
   "scripts": {
@@ -30,6 +35,9 @@
     "lint": "biome check .",
     "format": "biome check --write .",
     "verify": "pnpm lint && pnpm typecheck && pnpm test && pnpm build"
+  },
+  "dependencies": {
+    "fflate": "0.8.4"
   },
   "devDependencies": {
     "@biomejs/biome": "^2.4.0",
