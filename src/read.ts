@@ -194,10 +194,13 @@ export async function readOthers(
     .map((parts) => parts[0] as string)
     .filter((id) => id !== state.deviceId)
     .sort();
+  const byPath = new Map(listed.map((entry) => [entry.path, entry]));
   let isUrgent = false;
   for (const id of ids) {
     const path = paths(space).recent(id);
-    const found = await open<Recent>(context, path, tags.get(path));
+    const knownTag = tags.get(path);
+    if (knownTag !== undefined && byPath.get(path)?.tag === knownTag) continue;
+    const found = await open<Recent>(context, path, knownTag);
     if (!found && state.folder.isFirstRound) {
       // There when this device joined, so it is one of the user's, readable yet or not.
       await database.batch([

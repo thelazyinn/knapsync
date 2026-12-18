@@ -32,6 +32,11 @@
       "types": "./dist/storage/webdav.d.ts",
       "import": "./dist/storage/webdav.js"
     },
+    "./drive": {
+      "knapsync-source": "./src/storage/drive.ts",
+      "types": "./dist/storage/drive.d.ts",
+      "import": "./dist/storage/drive.js"
+    },
     "./testing": {
       "knapsync-source": "./src/testing.ts",
       "types": "./dist/testing.d.ts",

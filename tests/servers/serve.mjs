@@ -33,7 +33,10 @@ export async function serve(handle, { port = 0, random = Math.random, cors = tru
       // Named as asked for: "*" alone doesn't cover Authorization.
       const asked = request.headers["access-control-request-headers"];
       response.setHeader("access-control-allow-headers", asked ?? "*");
-      response.setHeader("access-control-allow-methods", "GET, PUT, DELETE, PROPFIND, MKCOL");
+      response.setHeader(
+        "access-control-allow-methods",
+        "GET, POST, PUT, PATCH, DELETE, PROPFIND, MKCOL",
+      );
       response.setHeader("access-control-expose-headers", "ETag");
     }
     const parts = [];
@@ -44,7 +47,9 @@ export async function serve(handle, { port = 0, random = Math.random, cors = tru
       if (cors && request.method === "OPTIONS") return response.writeHead(204).end();
       if (happens(store.faults.silent)) return undefined;
       if (happens(store.faults.refused)) return response.writeHead(503).end();
-      const isCut = request.method === "PUT" && happens(store.faults.cut);
+      const isCut =
+        (request.method === "PUT" || request.method === "POST" || request.method === "PATCH") &&
+        happens(store.faults.cut);
       const reply = handle(request, isCut ? body.subarray(0, body.length >> 1) : body, store);
       if (isCut) return response.destroy();
       response.writeHead(reply.status, reply.headers).end(reply.body);
