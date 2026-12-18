@@ -2,7 +2,7 @@
 import { type Context, readState, type State, saveState } from "./context.js";
 import type { SqlStatement, SqlValue } from "./database.js";
 import type { Entry, FileRef, PositionValue } from "./format.js";
-import { deviceOf, loadItem, saveItem, writerStatement } from "./items.js";
+import { deviceOf, loadItem, saveItem, writerStatement, writers } from "./items.js";
 import type { SyncKind } from "./kinds.js";
 import { append } from "./outbox.js";
 import { type Change, pack, remove, type Update } from "./settle.js";
@@ -18,9 +18,34 @@ export async function busyItems(context: Context): Promise<string[]> {
   return busy;
 }
 
+/** What is being written, and what points at it, so that a target is never sent after. */
+async function heldBack(context: Context): Promise<string[]> {
+  const busy = new Set(await busyItems(context));
+  let known = 0;
+  while (busy.size > known) {
+    known = busy.size;
+    for (const kind of context.schema.kinds) {
+      for (const table of kind.tables) {
+        if (!table.links) continue;
+        const rows = await context.database.query(
+          `SELECT p.item, p.key, ${rowValueSql(table, table.columns, "p.key")} AS value
+           FROM knapsync_pending p WHERE p.tbl = ? AND p.part = 'main' AND p.item >= ? AND p.item < ?`,
+          [table.table, `${kind.kind}:`, `${kind.kind};`],
+        );
+        for (const row of rows) {
+          if (row.value === null) continue;
+          const targets = context.schema.targets(table, String(row.key), String(row.value));
+          if (targets.some((target) => busy.has(target.item))) busy.add(String(row.item));
+        }
+      }
+    }
+  }
+  return [...busy];
+}
+
 /** Takes the noted rows out of `pending` with their values, all at one moment. */
 async function stage(context: Context): Promise<void> {
-  const busy = JSON.stringify(await busyItems(context));
+  const busy = JSON.stringify(await heldBack(context));
   const statements: SqlStatement[] = [];
   for (const kind of context.schema.kinds) {
     for (const table of kind.tables) {
@@ -133,13 +158,27 @@ async function packItem(
 ): Promise<SqlStatement[]> {
   const now = context.now();
   const device = deviceOf(state);
+  // Never before the write it replaces, even when that device's clock runs ahead of this one.
+  const after = async (part: "main" | "position", keys: string[]) => {
+    const known = await writers(context, name, part);
+    return Math.max(now, ...keys.map((key) => (known.get(key)?.at ?? 0) + 1));
+  };
   const statements: SqlStatement[] = [];
   const main = rows.filter((row) => row.part === "main" && row.value !== row.before);
-  const positions: PositionValue[] = rows.flatMap((row) =>
+  const moved = rows.flatMap((row) =>
     row.part === "position" && row.value !== null && row.value !== row.before
-      ? [{ key: rowKey(row.tbl, row.key), value: row.value, deviceId: device.id, at: now }]
+      ? [{ key: rowKey(row.tbl, row.key), value: row.value }]
       : [],
   );
+  const movedAt = await after(
+    "position",
+    moved.map((position) => position.key),
+  );
+  const positions: PositionValue[] = moved.map((position) => ({
+    ...position,
+    deviceId: device.id,
+    at: movedAt,
+  }));
   const files = await fileRefs(
     context,
     main.map((row) => row.value),
@@ -200,16 +239,15 @@ async function packItem(
     const changes: Change[] = [];
     if (main.length > 0) {
       const number = ++state.lastChange;
-      const change: Change = {
-        deviceId: device.id,
-        number,
-        order: number,
-        at: now,
-        rows: main.map((row) => ({ key: rowKey(row.tbl, row.key), value: row.value })),
-      };
+      const written = main.map((row) => ({ key: rowKey(row.tbl, row.key), value: row.value }));
+      const at = await after(
+        "main",
+        written.map((row) => row.key),
+      );
+      const change: Change = { deviceId: device.id, number, order: number, at, rows: written };
       changes.push(change);
       for (const row of change.rows) {
-        statements.push(writerStatement(name, row.key, "main", change, number, now));
+        statements.push(writerStatement(name, row.key, "main", change, number, at));
       }
     }
     if (changes.length > 0 || positions.length > 0) {
@@ -229,7 +267,14 @@ async function packItem(
   }
   for (const position of positions) {
     statements.push(
-      writerStatement(name, position.key, "position", { deviceId: device.id, number: 0 }, 0, now),
+      writerStatement(
+        name,
+        position.key,
+        "position",
+        { deviceId: device.id, number: 0 },
+        0,
+        position.at,
+      ),
     );
   }
   return statements;
@@ -238,7 +283,11 @@ async function packItem(
 /** Makes a change for every item with noted rows. */
 export async function packPending(context: Context): Promise<void> {
   await stage(context);
-  for (const [name, rows] of await noted(context)) {
+  // Targets are sent first, so a reader that gets only part of the files gets them first too.
+  const items = [...(await noted(context))].sort(
+    ([a], [b]) => context.schema.rank(a) - context.schema.rank(b),
+  );
+  for (const [name, rows] of items) {
     const state = await readState(context.database);
     if (!state) return;
     const kind = context.schema.kindOf(name);

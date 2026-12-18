@@ -37,7 +37,7 @@ export async function dropTriggers(database: Database): Promise<SqlStatement[]> 
 /** Creates the tables and the triggers, or brings them up to date with the descriptions. */
 export async function install(database: Database, kinds: readonly SyncKind[]): Promise<void> {
   const wanted = triggers(kinds);
-  const hash = fingerprint(wanted.map((trigger) => trigger.sql).join("\n"));
+  const hash = fingerprint([...TABLES, ...wanted.map((trigger) => trigger.sql)].join("\n"));
   if (await isInstalled(database)) {
     const [state] = await database.query("SELECT triggersHash FROM knapsync_state");
     const present = new Set(await namesOf(database, "trigger"));

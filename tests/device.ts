@@ -33,6 +33,7 @@ const CONTENT = [
   "SELECT noteId, tag, colour FROM tags ORDER BY noteId, tag",
   "SELECT key, value FROM settings WHERE key <> 'zoom' ORDER BY key",
   "SELECT id, what FROM history ORDER BY id",
+  "SELECT id, code FROM extras ORDER BY id",
   "SELECT hash, mimeType, byteSize FROM files ORDER BY hash",
 ];
 
@@ -64,6 +65,10 @@ export async function notesDevice(
       ...options,
     });
     await sync.setUp(name);
+    // The same ids in every run: ties between two histories are broken by them.
+    await database.batch([
+      { sql: "UPDATE knapsync_state SET deviceId = ?", params: [`device-${name}`] },
+    ]);
     sync.connect(storage, await keysFromCode(code));
     return sync;
   };

@@ -77,6 +77,7 @@ export async function loadItem(
     order: Number(row.sortOrder),
     at: row.at === null ? undefined : Number(row.at),
     key: String(row.key),
+    ...(row.beforeNumber === -1 ? { forgotten: true as const } : {}),
     before:
       row.beforeDevice === null
         ? undefined
@@ -248,7 +249,7 @@ export function saveItem(
         undo.key,
         undo.before?.value ?? null,
         undo.before?.deviceId ?? null,
-        undo.before?.number ?? null,
+        undo.forgotten ? -1 : (undo.before?.number ?? null),
       ],
     });
   }
@@ -275,6 +276,57 @@ export function saveItem(
     );
   }
   return { state, app: writeRows ? appStatements(context, loaded, at) : [] };
+}
+
+/**
+ * Rows that are again as an earlier change of this device, or of a removed one, wrote them, after
+ * a later change was taken back. The files holding them may be tidied away by now, so this device
+ * sends them once more.
+ */
+export function restored(loaded: Loaded, state: State, removed: Set<string>): Change[] {
+  const { item, writers } = loaded;
+  if (item.head.deleted) return [];
+  const changes = new Map<string, Change>();
+  for (const [key, row] of item.rows) {
+    const old = writers.get(key);
+    if (old?.deviceId === row.deviceId && old.number === row.number) continue;
+    const isMine = row.deviceId === state.deviceId && row.number <= state.lastChange;
+    if (!row.number || !(isMine || removed.has(row.deviceId))) continue;
+    const id = changeId(row);
+    const made = item.applied.find((undo) => changeId(undo) === id);
+    const change = changes.get(id) ?? {
+      deviceId: row.deviceId,
+      number: row.number,
+      order: made?.order ?? row.number,
+      at: made?.at,
+      rows: [],
+    };
+    change.rows.push({ key, value: row.value });
+    changes.set(id, change);
+  }
+  return [...changes.values()];
+}
+
+export type Writer = { at: number; deviceId: string };
+
+/** Who wrote each row of an item last, and when by that device's clock. */
+export async function writers(
+  context: Context,
+  item: string,
+  part: "main" | "position",
+): Promise<Map<string, Writer>> {
+  const rows = await context.database.query(
+    "SELECT key, at, deviceId FROM knapsync_rows WHERE item = ? AND part = ?",
+    [item, part],
+  );
+  return new Map(
+    rows.map((row) => [String(row.key), { at: Number(row.at), deviceId: String(row.deviceId) }]),
+  );
+}
+
+export async function removedDevices(context: Context): Promise<Set<string>> {
+  const rows = await context.database.query("SELECT id FROM knapsync_devices WHERE isRemoved = 1");
+  return new Set(rows.map((row) => String(row.id)));
 }
 
 export const writerStatement = (

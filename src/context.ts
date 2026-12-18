@@ -39,6 +39,12 @@ export type Folder = {
   /** Until the first round, every device found in storage is one the user already has. */
   isFirstRound: boolean;
   needsTidy: boolean;
+  /** Publishing everything was started and isn't finished. */
+  isRepublishing: boolean;
+  /** The storage space this folder is in. Another one means everything is published again. */
+  space: string;
+  /** Changes of other devices that this folder includes too. */
+  covers: Record<string, number>;
 };
 
 export const newFolder = (): Folder => ({
@@ -54,6 +60,9 @@ export const newFolder = (): Folder => ({
   openedAt: 0,
   isFirstRound: true,
   needsTidy: false,
+  isRepublishing: false,
+  space: "",
+  covers: {},
 });
 
 export type State = { deviceId: string; name: string; lastChange: number; folder: Folder };

@@ -31,6 +31,7 @@ export const TABLES: readonly string[] = [
   beforeJson TEXT,
   valueJson TEXT
 ) STRICT`,
+  `CREATE INDEX IF NOT EXISTS knapsync_packing_row ON knapsync_packing(item, key)`,
   // This device's version of each item, and what it hasn't followed.
   `CREATE TABLE IF NOT EXISTS knapsync_items (
   item TEXT PRIMARY KEY,
@@ -53,6 +54,9 @@ export const TABLES: readonly string[] = [
   beforeNumber INTEGER
 ) STRICT`,
   `CREATE INDEX IF NOT EXISTS knapsync_before_item ON knapsync_before(item)`,
+  // Found on every round, among records that mostly hold no text.
+  `CREATE INDEX IF NOT EXISTS knapsync_before_text ON knapsync_before(item)
+  WHERE beforeValue IS NOT NULL`,
   // Who wrote each row last.
   `CREATE TABLE IF NOT EXISTS knapsync_rows (
   item TEXT NOT NULL,
@@ -96,6 +100,11 @@ export const TABLES: readonly string[] = [
   byteSize INTEGER NOT NULL,
   isUploaded INTEGER NOT NULL DEFAULT 0,
   isWanted INTEGER NOT NULL DEFAULT 0
+) STRICT, WITHOUT ROWID`,
+  // Changes of a device that another device's folder says it includes in its own.
+  `CREATE TABLE IF NOT EXISTS knapsync_covered (
+  deviceId TEXT PRIMARY KEY,
+  number INTEGER NOT NULL
 ) STRICT, WITHOUT ROWID`,
   `CREATE TABLE IF NOT EXISTS knapsync_guard (ok INTEGER CHECK (ok = 0)) STRICT`,
 ];

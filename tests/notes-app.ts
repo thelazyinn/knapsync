@@ -14,6 +14,7 @@ CREATE TABLE pages (id TEXT PRIMARY KEY, noteId TEXT NOT NULL REFERENCES notes(i
 CREATE TABLE tags (noteId TEXT NOT NULL REFERENCES notes(id), tag TEXT NOT NULL,
   colour TEXT NOT NULL, updatedAt INTEGER NOT NULL, PRIMARY KEY (noteId, tag)) STRICT;
 CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL, updatedAt INTEGER NOT NULL) STRICT;
+CREATE TABLE extras (id TEXT PRIMARY KEY, code TEXT NOT NULL) STRICT;
 CREATE TABLE history (id TEXT PRIMARY KEY, what TEXT NOT NULL) STRICT;
 CREATE TABLE window_size (id INTEGER PRIMARY KEY, width INTEGER NOT NULL) STRICT;
 `;
@@ -94,6 +95,13 @@ export const KINDS: readonly SyncKind[] = [
         where: "$row.key <> 'zoom'",
       },
     ],
+  },
+  {
+    // Can come back under the same id, like an installed addon.
+    kind: "extra",
+    conflict: "ask",
+    removal: "wins",
+    tables: [{ table: "extras", key: ["id"], item: "$row.id", columns: ["code"] }],
   },
   {
     kind: "history",

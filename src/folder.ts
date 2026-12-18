@@ -12,7 +12,7 @@ import {
   type Recent,
   TIDY_AT,
 } from "./format.js";
-import { readValues } from "./items.js";
+import { readValues, removedDevices } from "./items.js";
 import { fileRefs } from "./pack.js";
 import type { Change, Head } from "./settle.js";
 import { readRows, splitKey } from "./tables.js";
@@ -38,10 +38,20 @@ export async function newsOf(context: Connected, state: State): Promise<News> {
     "SELECT hash FROM knapsync_files WHERE isWanted = 1 ORDER BY hash",
   );
   const active = devices.filter((d) => d.isAllowed && !d.isRemoved);
+  // What was read but couldn't be applied yet doesn't count as seen.
+  const held = new Set(
+    (await context.database.query("SELECT DISTINCT deviceId FROM knapsync_held")).map((row) =>
+      String(row.deviceId),
+    ),
+  );
   return {
     name: state.name,
     openedAt: state.folder.openedAt,
-    seen: Object.fromEntries(active.map((d) => [String(d.id), Number(d.readChange)])),
+    seen: Object.fromEntries(
+      active
+        .filter((d) => !held.has(String(d.id)))
+        .map((d) => [String(d.id), Number(d.readChange)]),
+    ),
     // Only what a person allowed here or elsewhere is passed on, never what was taken on trust
     // when joining.
     allowed: active.filter((d) => d.isAllowed === 1).map((d) => String(d.id)),
@@ -64,6 +74,7 @@ async function writeRecent(
   const recent: Recent = {
     device: state.deviceId,
     ...news,
+    covers: folder.covers,
     lastChange: state.lastChange,
     seq: folder.seq,
     base: folder.base,
@@ -139,13 +150,28 @@ type Own = {
   at: number;
 };
 
-/** Each item's version, with the rows written last by this device or a removed one. */
-async function baseEntries(context: Connected, state: State): Promise<Entry[]> {
+/**
+ * The other devices whose own folder here holds their rows, so that `base` can leave those out.
+ * Not one that was removed, nor one with no folder, as after the storage was emptied or changed.
+ */
+async function presentDevices(context: Connected, state: State): Promise<string> {
+  const folder = paths(await context.keys.space()).devices;
+  const removed = await removedDevices(context);
+  const ids = (await context.storage.list(folder))
+    .map((entry) => entry.path.slice(folder.length).split("/"))
+    .filter((parts) => parts.length === 2 && parts[1] === "recent")
+    .map((parts) => parts[0] as string)
+    .filter((id) => id !== state.deviceId && !removed.has(id));
+  return JSON.stringify(ids);
+}
+
+/** Each item's version, with every row whose writer isn't among `present`. */
+async function baseEntries(context: Connected, present: string): Promise<Entry[]> {
   const { database } = context;
   const rows = (await database.query(
     `SELECT item, key, part, deviceId, number, sortOrder, at FROM knapsync_rows
-     WHERE deviceId = ? OR deviceId IN (SELECT id FROM knapsync_devices WHERE isRemoved = 1)`,
-    [state.deviceId],
+     WHERE deviceId NOT IN (SELECT value FROM json_each(?))`,
+    [present],
   )) as unknown as Own[];
   const heads = await database.query("SELECT item, headJson FROM knapsync_items");
   const items = new Map<string, { head?: Head; rows: Own[] }>(
@@ -203,6 +229,16 @@ async function baseEntries(context: Connected, state: State): Promise<Entry[]> {
   return entries;
 }
 
+/** For each device whose rows the base holds, how far that reaches. */
+async function coversOf(context: Connected, present: string): Promise<Record<string, number>> {
+  const rows = await context.database.query(
+    `SELECT id, readChange FROM knapsync_devices WHERE readChange > 0
+     AND id NOT IN (SELECT value FROM json_each(?)) AND id NOT IN (SELECT deviceId FROM knapsync_held)`,
+    [present],
+  );
+  return Object.fromEntries(rows.map((row) => [String(row.id), Number(row.readChange)]));
+}
+
 /**
  * Merges everything into a new `base`. The files it replaces are deleted by the next tidy, so a
  * device that is still reading them isn't interrupted.
@@ -215,15 +251,17 @@ export async function tidy(context: Connected, state: State): Promise<string | u
   const news = await newsOf(context, state);
   const folder: Folder = { ...state.folder, garbage: [] };
   const n = folder.nextFile++;
+  const present = await presentDevices(context, state);
   await put(context, paths(space).base(state.deviceId, n), {
     upTo: folder.seq,
-    entries: await baseEntries(context, state),
+    entries: await baseEntries(context, present),
   } satisfies BaseFile);
   folder.garbage = [
     ...(folder.base ? [paths(space).base(state.deviceId, folder.base.n)] : []),
     ...folder.logs.map((log) => paths(space).log(state.deviceId, log.n)),
   ];
   folder.base = { n, upTo: folder.seq };
+  folder.covers = await coversOf(context, present);
   folder.logs = [];
   folder.loggedSeq = folder.seq;
   folder.needsTidy = false;

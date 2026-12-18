@@ -32,6 +32,8 @@ export type Recent = {
   removed: string[];
   /** Files this device couldn't get. Whoever has them stores them again. */
   wanted: string[];
+  /** For other devices, the change this folder includes everything up to. */
+  covers: Record<string, number>;
   base: { n: number; upTo: number } | null;
   logs: { n: number; from: number; to: number }[];
   entries: Entry[];
@@ -55,6 +57,8 @@ export const paths = (space: string) => ({
   recent: (device: string) => `${space}/devices/${device}/recent`,
   log: (device: string, n: number) => `${space}/devices/${device}/${numbered("log", n)}`,
   base: (device: string, n: number) => `${space}/devices/${device}/${numbered("base", n)}`,
+  /** Says that the devices now use another code. */
+  moved: `${space}/devices/moved`,
   files: `${space}/files/`,
   filePart: (name: string, part: number) => `${space}/files/${name}/${part}`,
 });

@@ -41,11 +41,20 @@ export type Item = {
   /** Rows edited since the last change, with what they held before. */
   unsaved: Map<string, Row | undefined>;
   /** What every applied change replaced, oldest first, so it can be taken back. */
-  applied: (ChangeRef & { order: number; at?: number; key: string; before: Row | undefined })[];
+  applied: (ChangeRef & {
+    order: number;
+    at?: number;
+    key: string;
+    before: Row | undefined;
+    /** The old value was cleared away, so taking the change back leaves the newer one. */
+    forgotten?: true;
+  })[];
   /** Changes this device knows but doesn't have in its rows. */
   aside: Map<string, Change>;
   /** Other devices' versions that this one hasn't followed. */
   waiting: Head[];
+  /** Rows of taken back changes whose old value was cleared away. See `repair`. */
+  unrestored: Set<string>;
 };
 
 /** This device. `lastChange` counts up across all items and is never reused. */
@@ -83,6 +92,7 @@ export function newItem(): Item {
     applied: [],
     aside: new Map(),
     waiting: [],
+    unrestored: new Set(),
   };
 }
 
@@ -129,17 +139,48 @@ export function isReady(head: Head, deviceId: string, read: Version): boolean {
   );
 }
 
-/** Takes in another device's update. Call `settle` after the last one. */
+/**
+ * Takes in another device's update. Call `settle` after the last one. The rows of one change may
+ * arrive in several updates, since a device sends only those it still holds.
+ */
 export function receive(item: Item, update: Update): void {
-  for (const change of update.changes) {
+  for (const change of item.head.deleted ? [] : update.changes) {
     const id = changeId(change);
-    const isKnown =
-      includes(item.head, change) ||
-      item.aside.has(id) ||
-      item.applied.some((undo) => changeId(undo) === id);
-    if (!item.head.deleted && !isKnown) item.aside.set(id, copyChange(change));
+    const applied = item.applied.filter((undo) => changeId(undo) === id);
+    const aside = item.aside.get(id);
+    const known = new Set([...applied, ...(aside?.rows ?? [])].map((row) => row.key));
+    const rows = change.rows.filter((row) => !known.has(row.key));
+    if (aside) aside.rows.push(...rows);
+    else if (applied.length > 0 || includes(item.head, change)) {
+      for (const row of rows) applyLate(item, change, row);
+    } else item.aside.set(id, copyChange(change));
   }
   item.waiting.push(copyHead(update.head));
+}
+
+/** Puts one row of an applied change where it belongs: below the changes made after it. */
+function applyLate(item: Item, change: Change, { key, value }: Change["rows"][number]): void {
+  const { deviceId, number, order, at } = change;
+  const record = { deviceId, number, order, at, key };
+  const above = item.applied.findIndex(
+    (undo) =>
+      undo.key === key &&
+      (undo.order > order || (undo.order === order && undo.deviceId > deviceId)),
+  );
+  const later = item.applied[above];
+  if (!later) {
+    item.applied.push({ ...record, before: item.rows.get(key) });
+    item.rows.set(key, { value, deviceId, number });
+    return;
+  }
+  // What `later` replaced is now replaced by this change, cleared or not.
+  const { forgotten, ...rest } = later;
+  item.applied.splice(
+    above,
+    1,
+    { ...record, before: later.before, ...(forgotten && { forgotten }) },
+    { ...rest, before: { value, deviceId, number } },
+  );
 }
 
 /** Follows the other devices as far as possible without the user. Returns what to send. */
@@ -315,6 +356,10 @@ function switchTo(device: Device, item: Item, target: Head, isAnswer: boolean): 
     };
     into.set(id, change);
     change.rows.push({ key: undo.key, value: item.rows.get(undo.key)?.value ?? null });
+    if (undo.forgotten) {
+      item.unrestored.add(undo.key);
+      continue;
+    }
     if (undo.before) item.rows.set(undo.key, undo.before);
     else item.rows.delete(undo.key);
   }
@@ -332,6 +377,16 @@ function switchTo(device: Device, item: Item, target: Head, isAnswer: boolean): 
   item.head = copyHead(target);
 }
 
+/**
+ * A row that kept a newer value, because the old one was gone, is saved as a new change, so every
+ * device ends up with the value this one has.
+ */
+export function repair(device: Device, item: Item): Update | null {
+  const keys = [...item.unrestored];
+  item.unrestored.clear();
+  return item.head.deleted || keys.length === 0 ? null : pack(device, item, keys);
+}
+
 /** The item as it would be after following `target`, for example to show the other side. */
 export function preview(device: Device, item: Item, target: Head): Item {
   const copy: Item = {
@@ -341,6 +396,7 @@ export function preview(device: Device, item: Item, target: Head): Item {
     applied: [...item.applied],
     aside: new Map([...item.aside].map(([id, change]) => [id, copyChange(change)])),
     waiting: [],
+    unrestored: new Set(),
   };
   switchTo(device, copy, target, true);
   return copy;

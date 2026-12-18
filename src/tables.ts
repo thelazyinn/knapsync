@@ -34,6 +34,28 @@ export class Schema {
     return this.kinds.findIndex((kind) => kind.kind === splitItem(item).kind);
   }
 
+  /** The item that is one row of `table` with this id, when rows there are items of their own. */
+  private itemOf(table: string, id: string): string | undefined {
+    const kind = this.kinds.find((k) =>
+      k.tables.some((t) => t.table === table && t.item === "$row.id"),
+    );
+    return kind && `${kind.kind}:${id}`;
+  }
+
+  /** The items a row points at, with the column that does and the id in it. */
+  targets(
+    table: SyncTable,
+    keyJson: string,
+    value: string,
+  ): { item: string; link: Link; id: string }[] {
+    const row: Columns = { ...keyValues(table, keyJson), ...(JSON.parse(value) as Columns) };
+    return (table.links ?? []).flatMap((link) => {
+      const id = row[link.column];
+      const item = typeof id === "string" ? this.itemOf(link.to, id) : undefined;
+      return typeof id === "string" && item ? [{ item, link, id }] : [];
+    });
+  }
+
   table(item: string, table: string): SyncTable {
     const found = this.kindOf(item)?.tables.find((t) => t.table === table);
     if (!found) throw new Error(`No table ${table} is described for ${item}`);
@@ -274,5 +296,18 @@ export function insertFile(
     sql: `INSERT OR IGNORE INTO ${table.table} (${[table.hash, ...columns].join(", ")})
 VALUES (${["?", ...columns.map(() => "?")].join(", ")})`,
     params: [hash, ...columns.map((column) => row[column] ?? null)],
+  };
+}
+
+/** Fills in a link that was left empty because its target wasn't there yet. */
+export function relink(
+  table: SyncTable,
+  keyJson: string,
+  column: string,
+  target: SqlValue,
+): SqlStatement {
+  return {
+    sql: `UPDATE ${table.table} SET ${column} = ? WHERE ${column} IS NULL AND ${matches(table, table.table, "?")}`,
+    params: [target, ...table.key.map(() => keyJson)],
   };
 }

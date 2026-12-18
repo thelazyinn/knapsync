@@ -1,5 +1,5 @@
 /** The loop: pack, read the others, apply, save. One round runs at a time. */
-import { applyHeld } from "./apply.js";
+import { applyHeld, clearOld } from "./apply.js";
 import {
   type Connected,
   type Context,
@@ -15,9 +15,11 @@ import { paths, type Recent } from "./format.js";
 import { type Keys, NewerFormatError } from "./keys.js";
 import type { FileTable, SyncKind } from "./kinds.js";
 import { packPending } from "./pack.js";
-import { open, RESTING_AFTER, readOthers, type Tags } from "./read.js";
+import { answerQuestion, type Question, questions } from "./questions.js";
+import { checkMoved, open, RESTING_AFTER, readOthers, type Tags } from "./read.js";
 import { install, isInstalled, markAll, uninstall } from "./recording.js";
-import { StorageError, type StorageErrorCode, type SyncStorage } from "./storage.js";
+import type { Choice } from "./settle.js";
+import { MovedError, StorageError, type StorageErrorCode, type SyncStorage } from "./storage.js";
 import { fingerprints, Schema } from "./tables.js";
 
 /** The longest a change waits to be saved, on a service with a shared limit. */
@@ -35,7 +37,9 @@ export type Reason =
   /** An older copy of this database is running: join again. */
   | "copy"
   /** Something that arrived couldn't be written here. */
-  | "apply";
+  | "apply"
+  /** A device was removed, or the code changed: type the new one. */
+  | "moved";
 
 export type Status = {
   state: "off" | "ready" | "loading" | "paused" | "problem";
@@ -44,6 +48,8 @@ export type Status = {
   /** Something is still to be saved. */
   isWaiting: boolean;
   savedAt: number | null;
+  /** How many questions wait for an answer here. */
+  questions?: number;
 };
 
 export type Device = {
@@ -85,6 +91,13 @@ export type Sync = {
   status(): Status;
   devices(): Promise<Device[]>;
   allow(deviceId: string): Promise<Status>;
+  questions(): Promise<Question[]>;
+  answer(item: string, choice: Choice, revision: string): Promise<Status>;
+  /**
+   * Stops listening to a device and empties the storage space. Connect again with a new code
+   * afterwards; the other devices are told to type it.
+   */
+  removeDevice(deviceId: string): Promise<void>;
   /** Forgets everything about sync on this device. */
   leave(): Promise<void>;
   /** Files to keep although no row of the app may point at them. */
@@ -144,14 +157,53 @@ export function createSync(options: SyncOptions): Sync {
     return next;
   };
 
-  /** True when an older copy of this database has taken over its folder. */
-  async function isOvertaken(on: Connected, state: State): Promise<boolean> {
+  /**
+   * What became of this device's folder: an older copy of the database may have taken it over,
+   * and someone may have emptied it.
+   */
+  async function ownFolder(on: Connected, state: State): Promise<"mine" | "overtaken" | "gone"> {
     const path = paths(await on.keys.space()).recent(state.deviceId);
     const found = await open<Recent>(on, path, ownTag);
-    if (!found || found === "same") return false;
+    if (found === "same") return "mine";
+    if (!found) {
+      if (state.folder.savedAt === null) return "mine";
+      const folder = path.slice(0, -"recent".length);
+      return (await on.storage.list(folder)).length === 0 ? "gone" : "mine";
+    }
     const ahead = found.value.lastChange > state.lastChange || found.value.seq > state.folder.seq;
     if (!ahead) ownTag = found.tag;
-    return ahead;
+    return ahead ? "overtaken" : "mine";
+  }
+
+  /**
+   * Starts the folder again where there is none: after a new code, another service or an emptied
+   * one. Everything this device has is published.
+   */
+  async function publishAll(on: Connected, state: State, space: string): Promise<void> {
+    // Counts as news of its own, so a device that had read everything reads the new base. Saved
+    // before anything is written: storage must never be ahead of the database.
+    const seq = state.folder.seq + 1;
+    state.folder = { ...state.folder, seq, isRepublishing: true };
+    await database.batch([saveState(state)]);
+    state.folder = {
+      ...state.folder,
+      isRepublishing: false,
+      loggedSeq: seq,
+      logs: [],
+      base: null,
+      garbage: [],
+      published: { seq: 0, news: "" },
+      space,
+      covers: {},
+    };
+    tags.clear();
+    ownTag = undefined;
+    await database.batch([
+      { sql: "UPDATE knapsync_files SET isUploaded = 0 WHERE isWanted = 0" },
+      { sql: "UPDATE knapsync_devices SET readSeq = 0" },
+    ]);
+    // The new state is saved only with the files in place, so a failure starts over.
+    ownTag = await tidy(on, state);
   }
 
   /** Waiting is only safe when every device in use already has the newest change. */
@@ -171,14 +223,14 @@ export function createSync(options: SyncOptions): Sync {
   async function step(on: Connected, isAsked: boolean): Promise<Status> {
     let state = await readState(database);
     if (!state) return report(OFF);
-    if (await isOvertaken(on, state)) {
-      return report({
-        state: "paused",
-        reason: "copy",
-        isWaiting: true,
-        savedAt: state.folder.savedAt,
-      });
+    const space = await on.keys.space();
+    const own = await ownFolder(on, state);
+    if (own === "overtaken") {
+      const { savedAt } = state.folder;
+      return report({ state: "paused", reason: "copy", isWaiting: true, savedAt });
     }
+    // Looked at before anything is written again: a removed device can read the old space.
+    if (own === "gone") await checkMoved(on);
     const now = context.now();
     if (now - state.folder.openedAt >= DAY) {
       state.folder.openedAt = now;
@@ -186,9 +238,16 @@ export function createSync(options: SyncOptions): Sync {
     }
     await packPending(on);
     state = (await readState(database)) as State;
+    const isElsewhere = state.folder.space !== "" && state.folder.space !== space;
+    if (isElsewhere || own === "gone" || state.folder.isRepublishing) {
+      await publishAll(on, state, space);
+    }
+    state.folder.space = space;
+    await database.batch([saveState(state)]);
     const { isUrgent } = await readOthers(on, state, tags);
     const applied = await applyHeld(on, state);
     const downloaded = await downloadFiles(on);
+    await clearOld(on);
     if (applied.items.length > 0 || downloaded > 0) options.onChange?.(applied.items);
 
     state = (await readState(database)) as State;
@@ -205,7 +264,8 @@ export function createSync(options: SyncOptions): Sync {
     else if (isNews) schedule(SAVE_WITHIN - waited);
 
     const isWaiting = isNews && !isDue && state.folder.dirtySince !== null;
-    const base = { isWaiting, savedAt: state.folder.savedAt };
+    const open = (await questions(on)).filter((one) => one.canAnswer).length;
+    const base = { isWaiting, savedAt: state.folder.savedAt, questions: open };
     if (applied.error !== undefined) {
       const message =
         applied.error instanceof Error ? applied.error.message : String(applied.error);
@@ -233,6 +293,9 @@ export function createSync(options: SyncOptions): Sync {
       if (error instanceof NewerFormatError) {
         return report({ ...base, state: "paused", reason: "newer", message });
       }
+      if (error instanceof MovedError) {
+        return report({ ...base, state: "paused", reason: "moved", message });
+      }
       const reason = error instanceof StorageError ? error.code : "other";
       if (reason === "denied") return report({ ...base, state: "paused", reason, message });
       retry = Math.min(retry ? retry * 2 : FIRST_RETRY, LAST_RETRY);
@@ -242,6 +305,13 @@ export function createSync(options: SyncOptions): Sync {
       if (!(error instanceof StorageError)) throw error;
       return failed;
     }
+  }
+
+  /** Runs `work` while no round is running. */
+  function exclusive<T>(work: () => Promise<T>): Promise<T> {
+    const done = running.catch(() => {}).then(work);
+    running = done;
+    return done;
   }
 
   function round({ save: isAsked = false }: { save?: boolean } = {}): Promise<Status> {
@@ -310,6 +380,34 @@ export function createSync(options: SyncOptions): Sync {
         { sql: "UPDATE knapsync_devices SET isAllowed = 1 WHERE id = ?", params: [deviceId] },
       ]);
       return round({ save: true });
+    },
+    async questions() {
+      const on = connected;
+      if (!on || !(await isInstalled(database))) return [];
+      return exclusive(async () => {
+        await packPending(on);
+        return questions(on);
+      });
+    },
+    async answer(item, choice, revision) {
+      const on = connected;
+      if (!on) return status;
+      await exclusive(() => answerQuestion(on, item, choice, revision));
+      return round({ save: true });
+    },
+    async removeDevice(deviceId) {
+      const on = connected;
+      if (!on) throw new Error("Sync isn't connected");
+      await exclusive(async () => {
+        await database.batch([
+          { sql: "UPDATE knapsync_devices SET isRemoved = 1 WHERE id = ?", params: [deviceId] },
+        ]);
+        const space = await on.keys.space();
+        for (const { path } of await on.storage.list(`${space}/`)) await on.storage.delete(path);
+        const { moved } = paths(space);
+        await on.storage.write(moved, await on.keys.seal(moved, new TextEncoder().encode("{}")));
+      });
+      disconnect();
     },
     async leave() {
       disconnect();

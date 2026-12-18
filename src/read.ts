@@ -3,6 +3,7 @@ import type { Connected, State } from "./context.js";
 import type { SqlStatement } from "./database.js";
 import { type BaseFile, type Entry, type LogFile, paths, type Recent } from "./format.js";
 import { isNewerFormat, NewerFormatError } from "./keys.js";
+import { MovedError } from "./storage.js";
 
 /** The tag of each file as last read in full, to skip what hasn't changed. */
 export type Tags = Map<string, string>;
@@ -28,6 +29,12 @@ export async function open<T>(
   } catch {
     return null;
   }
+}
+
+/** Throws when the devices of this space have moved to another code. */
+export async function checkMoved(context: Connected): Promise<void> {
+  const { moved } = paths(await context.keys.space());
+  if ((await open(context, moved)) !== null) throw new MovedError();
 }
 
 /** The entries after `from` that can be had now, in order and without gaps. */
@@ -78,7 +85,9 @@ export async function readOthers(
   const { database, storage, keys } = context;
   const space = await keys.space();
   const folder = paths(space).devices;
-  const ids = (await storage.list(folder))
+  const listed = await storage.list(folder);
+  if (listed.some((entry) => entry.path === paths(space).moved)) await checkMoved(context);
+  const ids = listed
     .map((entry) => entry.path.slice(folder.length).split("/"))
     .filter((parts) => parts.length === 2 && parts[1] === "recent")
     .map((parts) => parts[0] as string)
@@ -88,6 +97,15 @@ export async function readOthers(
   for (const id of ids) {
     const path = paths(space).recent(id);
     const found = await open<Recent>(context, path, tags.get(path));
+    if (!found && state.folder.isFirstRound) {
+      // There when this device joined, so it is one of the user's, readable yet or not.
+      await database.batch([
+        {
+          sql: "INSERT OR IGNORE INTO knapsync_devices (id, isAllowed, lastSeenAt) VALUES (?, 2, ?)",
+          params: [id, context.now()],
+        },
+      ]);
+    }
     if (!found || found === "same" || found.value.device !== id) continue;
     const recent = found.value;
     const now = context.now();
@@ -138,6 +156,14 @@ export async function readOthers(
             WHERE isWanted = 0 AND hash IN (SELECT value FROM json_each(?))`,
       params: [JSON.stringify(recent.wanted)],
     });
+    for (const [other, number] of Object.entries(recent.covers)) {
+      if (other === state.deviceId) continue;
+      statements.push({
+        sql: `INSERT INTO knapsync_covered (deviceId, number) VALUES (?, ?)
+              ON CONFLICT (deviceId) DO UPDATE SET number = max(number, excluded.number)`,
+        params: [other, number],
+      });
+    }
     const readSeq = Number(known?.readSeq ?? 0);
     let isComplete = false;
     // A lower number is an older copy of the file.

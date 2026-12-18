@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { newCode, type Status, StorageError } from "../src/index.js";
+import { keysFromCode, newCode, type Status, StorageError } from "../src/index.js";
 import { type PretendStorage, pretendStorage, STORAGE_CHECKS } from "../src/testing.js";
 import { type Clock, type NotesDevice, notesDevice } from "./device.js";
 import { KINDS } from "./notes-app.js";
@@ -385,6 +385,36 @@ describe("when something is wrong", () => {
     }
     expect(delays[0]).toBe(5_000);
     expect(storage.writes).toBe(0);
+  });
+
+  it("keeps changes waiting while storage is full", async () => {
+    const storage = pretendStorage();
+    const phone = await notesDevice("phone", storage, await newCode());
+    await phone.sync.round();
+    const original = storage.write;
+    storage.write = () => Promise.reject(new StorageError("full", "No room"));
+    await write(phone, "a");
+    expect(await phone.sync.round()).toMatchObject({
+      state: "problem",
+      reason: "full",
+      isWaiting: true,
+    });
+    storage.write = original;
+    expect(await phone.sync.round()).toMatchObject({ state: "ready", isWaiting: false });
+  });
+
+  it("uploads everything after a switch to another storage service", async () => {
+    const storage = pretendStorage();
+    const code = await newCode();
+    const phone = await notesDevice("phone", storage, code);
+    await write(phone, "a");
+    await phone.sync.round();
+    const next = pretendStorage();
+    phone.sync.connect(next, await keysFromCode(code));
+    await phone.sync.round();
+    const laptop = await notesDevice("laptop", next, code);
+    await laptop.sync.round();
+    expect(await laptop.content()).toBe(await phone.content());
   });
 
   it("stops when an older copy of the database is running", async () => {
