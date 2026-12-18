@@ -45,7 +45,42 @@ export type Folder = {
   space: string;
   /** Changes of other devices that this folder includes too. */
   covers: Record<string, number>;
+  /** Set while another device is sending this new one everything through a relay. */
+  fill: Fill | null;
+  /** The random part of the relay room's name, as found in the storage space. */
+  room?: { space: string; value: string };
 };
+
+export type Fill = {
+  /** The device sending. Empty until one is there. */
+  from: string;
+  /** The last item received, so a lost connection continues from there. */
+  after: string | null;
+  /** The sender's numbers when it began, which hold once every item has come. */
+  upTo: number;
+  lastChange: number;
+  seen: Record<string, number>;
+  done: number;
+  total: number;
+  hasItems: boolean;
+  /** How many files have come. */
+  files: number;
+  /** Files the sender doesn't have. */
+  skipped: string[];
+};
+
+export const newFill = (): Fill => ({
+  from: "",
+  after: null,
+  upTo: 0,
+  lastChange: 0,
+  seen: {},
+  done: 0,
+  total: 0,
+  hasItems: false,
+  files: 0,
+  skipped: [],
+});
 
 export const newFolder = (): Folder => ({
   seq: 0,
@@ -63,6 +98,7 @@ export const newFolder = (): Folder => ({
   isRepublishing: false,
   space: "",
   covers: {},
+  fill: null,
 });
 
 export type State = { deviceId: string; name: string; lastChange: number; folder: Folder };

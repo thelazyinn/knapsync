@@ -4,6 +4,8 @@ import {
   type Connected,
   type Context,
   type Files,
+  type Fill,
+  newFill,
   readState,
   type State,
   saveState,
@@ -18,17 +20,26 @@ import { packPending } from "./pack.js";
 import { answerQuestion, type Question, questions } from "./questions.js";
 import { checkMoved, open, RESTING_AFTER, readOthers, type Tags } from "./read.js";
 import { install, isInstalled, markAll, uninstall } from "./recording.js";
+import type { SetTimer, Socket } from "./relay/client.js";
+import { createLive } from "./relay/live.js";
 import type { Choice } from "./settle.js";
 import { MovedError, StorageError, type StorageErrorCode, type SyncStorage } from "./storage.js";
 import { fingerprints, Schema } from "./tables.js";
 
 /** The longest a change waits to be saved, on a service with a shared limit. */
 export const SAVE_WITHIN = 10 * 60 * 1000;
+/** How long the devices in a relay room have to say they have a change, before it is saved. */
+export const CONFIRM_WITHIN = 10_000;
+/** How often storage is looked at while a relay brings the news. */
+const LOOK_WITH_RELAY = 5 * 60 * 1000;
 const FIRST_RETRY = 5_000;
 const LAST_RETRY = 5 * 60 * 1000;
 const DAY = 24 * 60 * 60 * 1000;
+const utf8 = new TextEncoder();
 /** Writes come in bursts, so a round waits for the burst to end. */
 const AFTER_A_WRITE = 2_000;
+/** Someone is waiting on the other side of a relay, so the wait is shorter. */
+const AFTER_A_WRITE_HEARD = 300;
 
 export type Reason =
   | StorageErrorCode
@@ -50,6 +61,17 @@ export type Status = {
   savedAt: number | null;
   /** How many questions wait for an answer here. */
   questions?: number;
+  /** The relay, when the sync code names one and another device is set up. */
+  relay?: "connected" | "old" | "unreachable";
+  /** A new device being sent everything by another one. */
+  fill?: {
+    /** No device that can send it is in the room. */
+    isWaiting: boolean;
+    /** Items, then files. */
+    isFiles: boolean;
+    done: number;
+    total: number;
+  };
 };
 
 export type Device = {
@@ -67,7 +89,9 @@ export type SyncOptions = {
   fileTable: FileTable;
   now?(): number;
   /** Returns how to cancel it. */
-  setTimer?(ms: number, run: () => void): () => void;
+  setTimer?: SetTimer;
+  /** How a relay is reached. */
+  socket?(url: string): Socket;
   limits?: Limits;
   /** Without a relay, how often to look for news. */
   pollEvery?: number;
@@ -86,6 +110,10 @@ export type Sync = {
   disconnect(): void;
   /** `save` also saves what could still wait: for "Sync now" and for leaving the app. */
   round(options?: { save?: boolean }): Promise<Status>;
+  /** Gets everything from storage, when no other device is there to send it. */
+  fillFromStorage(): Promise<Status>;
+  /** Waits for what is under way. */
+  settled(): Promise<void>;
   /** The app wrote something. */
   changed(): void;
   status(): Status;
@@ -133,6 +161,10 @@ export function createSync(options: SyncOptions): Sync {
   let retry = 0;
   let ownTag: string | undefined;
   let isForced = false;
+  /** A full round has worked since connecting, so this device's folder is known to be its own. */
+  let isChecked = false;
+  let unconfirmedSince: number | null = null;
+  let isArrivalQueued = false;
 
   const stopTimer = () => {
     cancel?.();
@@ -152,7 +184,34 @@ export function createSync(options: SyncOptions): Sync {
     });
   };
 
+  const live = createLive({
+    socket: options.socket ?? ((url) => new WebSocket(url) as unknown as Socket),
+    setTimer,
+    onMessage() {
+      if (isArrivalQueued) return;
+      isArrivalQueued = true;
+      running = running
+        .catch(() => {})
+        .then(() => {
+          isArrivalQueued = false;
+          return attempt(false, true);
+        })
+        // Failures are reported through the status.
+        .catch(() => {});
+    },
+    // What was written before this device joined the room is in storage, so look there. It also
+    // says whether the devices have moved to another code, which is when someone leaves the room.
+    onRoom() {
+      isChecked = false;
+      schedule(0);
+    },
+  });
+
   const report = (next: Status) => {
+    if (next.state === "paused") {
+      live.disconnect();
+      isChecked = false;
+    }
     const isNews = JSON.stringify(next) !== JSON.stringify(status);
     status = next;
     if (isNews) options.onStatus?.(next);
@@ -208,31 +267,89 @@ export function createSync(options: SyncOptions): Sync {
     ownTag = await tidy(on, state);
   }
 
-  /** Waiting is only safe when every device in use already has the newest change. */
+  /**
+   * Waiting is only safe when every device in use already has the newest change. One that is in the
+   * relay room is given a moment to say so.
+   */
   async function mustSaveNow(on: Connected, state: State): Promise<boolean> {
     if (!on.storage.sharedLimit) return true;
     if (state.folder.seq <= state.folder.published.seq) return false;
     const devices = await database.query(
       "SELECT seenJson, lastSeenAt FROM knapsync_devices WHERE isAllowed > 0 AND isRemoved = 0",
     );
-    return devices.some((device) => {
-      if (context.now() - Number(device.lastSeenAt) > RESTING_AFTER) return false;
+    const inUse = devices.filter((d) => context.now() - Number(d.lastSeenAt) <= RESTING_AFTER);
+    const isBehind = inUse.some((device) => {
       const seen = JSON.parse(String(device.seenJson)) as Record<string, number>;
       return (seen[state.deviceId] ?? 0) < state.lastChange;
     });
+    if (!isBehind || live.peers() < inUse.length) {
+      unconfirmedSince = null;
+      return isBehind;
+    }
+    unconfirmedSince ??= context.now();
+    const left = unconfirmedSince + CONFIRM_WITHIN - context.now();
+    if (left > 0) schedule(left);
+    return left <= 0;
   }
 
-  async function step(on: Connected, isAsked: boolean): Promise<Status> {
+  /**
+   * The relay room's name, made from the code and a random file in the storage, so that someone
+   * with only the code can't find the room. Looked up again while nobody else is there, in case two
+   * devices made the file at the same moment.
+   */
+  async function roomName(on: Connected, state: State, space: string): Promise<string | null> {
+    let value = state.folder.room?.space === space ? state.folder.room.value : undefined;
+    if (value === undefined || live.peers() === 0) {
+      const { room } = paths(space);
+      let found = await open<string>(on, room);
+      if (!found) {
+        const made = crypto.getRandomValues(new Uint8Array(16)).join(".");
+        await on.storage.write(room, await on.keys.seal(room, utf8.encode(JSON.stringify(made))));
+        found = await open<string>(on, room);
+      }
+      if (found && found !== "same") value = found.value;
+      if (value === undefined) return null;
+      state.folder.room = { space, value };
+      await database.batch([saveState(state)]);
+    }
+    const hash = await crypto.subtle.digest(
+      "SHA-256",
+      utf8.encode(`${await on.keys.roomId()} ${value}`),
+    );
+    return [...new Uint8Array(hash, 0, 16)].map((b) => b.toString(16).padStart(2, "0")).join("");
+  }
+
+  /** Joins the relay room when there is someone to talk to. */
+  async function join(on: Connected, state: State, address: string): Promise<void> {
+    const [other] = await database.query(
+      "SELECT 1 AS x FROM knapsync_devices WHERE isRemoved = 0 LIMIT 1",
+    );
+    if (!address || !(other || state.folder.fill)) return live.disconnect();
+    const room = await roomName(on, state, await on.keys.space());
+    // Turned off or changed while this round was looking.
+    if (room && connected === on) live.connect(address, room);
+  }
+
+  /**
+   * `isArrival`: only what the relay brought is dealt with. Storage isn't looked at, so this is
+   * only done once a full round has been.
+   */
+  async function step(on: Connected, isAsked: boolean, isArrival: boolean): Promise<Status> {
     let state = await readState(database);
     if (!state) return report(OFF);
     const space = await on.keys.space();
-    const own = await ownFolder(on, state);
-    if (own === "overtaken") {
-      const { savedAt } = state.folder;
-      return report({ state: "paused", reason: "copy", isWaiting: true, savedAt });
+    const address = await on.keys.relay();
+    let own: "mine" | "gone" = "mine";
+    if (!isArrival) {
+      const found = await ownFolder(on, state);
+      if (found === "overtaken") {
+        const { savedAt } = state.folder;
+        return report({ state: "paused", reason: "copy", isWaiting: true, savedAt });
+      }
+      own = found;
+      // Looked at before anything is written again: a removed device can read the old space.
+      if (own === "gone") await checkMoved(on);
     }
-    // Looked at before anything is written again: a removed device can read the old space.
-    if (own === "gone") await checkMoved(on);
     const now = context.now();
     if (now - state.folder.openedAt >= DAY) {
       state.folder.openedAt = now;
@@ -240,34 +357,79 @@ export function createSync(options: SyncOptions): Sync {
     }
     await packPending(on);
     state = (await readState(database)) as State;
-    const isElsewhere = state.folder.space !== "" && state.folder.space !== space;
-    if (isElsewhere || own === "gone" || state.folder.isRepublishing) {
-      await publishAll(on, state, space);
+    let isUrgent = false;
+    if (!isArrival) {
+      const isElsewhere = state.folder.space !== "" && state.folder.space !== space;
+      if (isElsewhere || own === "gone" || state.folder.isRepublishing) {
+        await publishAll(on, state, space);
+      }
+      state.folder.space = space;
+      // A new device with a relay is filled by another one, not from storage.
+      if (address && state.folder.isFirstRound && !state.folder.fill) {
+        const found = await on.storage.list(paths(space).devices);
+        const own = paths(space).recent(state.deviceId);
+        if (found.some((entry) => entry.path !== own && entry.path.endsWith("/recent"))) {
+          state.folder.fill = newFill();
+        }
+      }
+      await database.batch([saveState(state)]);
+      ({ isUrgent } = await readOthers(on, state, tags, state.folder.fill?.hasItems === false));
+      // Joining starts another round, so nothing falls between storage and the room.
+      await join(on, state, address);
+      isChecked = true;
     }
-    state.folder.space = space;
-    await database.batch([saveState(state)]);
-    const { isUrgent } = await readOthers(on, state, tags);
-    const applied = await applyHeld(on, state);
-    const downloaded = await downloadFiles(on);
+    const taken = await live.take(on);
+    isUrgent ||= taken.isUrgent;
+    state = (await readState(database)) as State;
+    const { fill } = state.folder;
+    const isAwaited = fill !== null && fill !== undefined && !fill.hasItems;
+    const applied = isAwaited ? { items: [] } : await applyHeld(on, state);
+    const downloaded = fill ? 0 : await downloadFiles(on);
     await clearOld(on);
-    if (applied.items.length > 0 || downloaded > 0) options.onChange?.(applied.items);
+    await live.ask(on, state);
+    const hasFiles = downloaded > 0 || taken.hasFiles;
+    if (applied.items.length > 0) options.onChange?.(applied.items);
+    // Told apart, so that whatever shows a picture looks again.
+    if (hasFiles) options.onChange?.([]);
 
     state = (await readState(database)) as State;
     state.folder.isFirstRound = false;
-    const isNews = hasNews(state, await newsOf(on, state));
+    const news = await newsOf(on, state);
+    const isNews = hasNews(state, news);
     if (isNews) state.folder.dirtySince ??= context.now();
     await database.batch([saveState(state)]);
 
     const waited = context.now() - (state.folder.dirtySince ?? context.now());
+    // While storage is refusing, a message arriving is no reason to try it again.
+    const isBackingOff = isArrival && retry > 0;
     const isDue =
-      isNews && (isAsked || isUrgent || waited >= SAVE_WITHIN || (await mustSaveNow(on, state)));
-    if (await canTidy(on, state, limits)) ownTag = await tidy(on, state);
+      !isBackingOff &&
+      isNews &&
+      (isAsked || isUrgent || waited >= SAVE_WITHIN || (await mustSaveNow(on, state)));
+    const isTidying = !isBackingOff && (await canTidy(on, state, limits));
+    // Nothing is written where a removed device can read it.
+    if (isArrival && (isDue || isTidying)) await checkMoved(on);
+    if (isTidying) ownTag = await tidy(on, state);
     else if (isDue) ownTag = await save(on, state, limits);
     else if (isNews) schedule(SAVE_WITHIN - waited);
+    if (isDue) unconfirmedSince = null;
+    // Saved first, then sent; only a save that waits on a shared limit is overtaken.
+    await live.tell(on, state, await newsOf(on, state));
 
     const isWaiting = isNews && !isDue && state.folder.dirtySince !== null;
     const open = (await questions(on)).filter((one) => one.canAnswer).length;
-    const base = { isWaiting, savedAt: state.folder.savedAt, questions: open };
+    const relay = live.state();
+    const base = {
+      isWaiting,
+      savedAt: state.folder.savedAt,
+      questions: open,
+      ...(relay &&
+        relay !== "connecting" &&
+        ({
+          relay: relay === "open" ? "connected" : relay === "old" ? "old" : "unreachable",
+        } as const)),
+      ...(state.folder.fill && { fill: await fillStatus(state.folder.fill) }),
+    };
     if (applied.error !== undefined) {
       const message =
         applied.error instanceof Error ? applied.error.message : String(applied.error);
@@ -276,18 +438,34 @@ export function createSync(options: SyncOptions): Sync {
     const [left] = await database.query(
       "SELECT EXISTS(SELECT 1 FROM knapsync_files WHERE isWanted = 1) AS n",
     );
-    return report({ ...base, state: Number(left?.n) > 0 ? "loading" : "ready" });
+    const isLoading = Number(left?.n) > 0 || Boolean(state.folder.fill);
+    return report({ ...base, state: isLoading ? "loading" : "ready" });
   }
 
-  async function attempt(isAsked: boolean): Promise<Status> {
+  async function fillStatus(fill: Fill): Promise<NonNullable<Status["fill"]>> {
+    const isWaiting = !live.hasSender();
+    if (!fill.hasItems) return { isWaiting, isFiles: false, done: fill.done, total: fill.total };
+    const [left] = await database.query(
+      "SELECT count(*) AS n FROM knapsync_files WHERE isWanted = 1",
+    );
+    const total = fill.files + Number(left?.n);
+    return { isWaiting, isFiles: true, done: fill.files, total };
+  }
+
+  async function attempt(isAsked: boolean, isArrival = false): Promise<Status> {
     const on = connected;
     if (!on || !(await isInstalled(database))) return report(OFF);
     // A refused password or a problem only a person can solve is never retried by itself.
     if (status.state === "paused" && !isAsked) return status;
     try {
-      const result = await step(on, isAsked);
-      retry = 0;
-      if (options.pollEvery && result.state !== "paused") schedule(options.pollEvery);
+      const isLight = isArrival && isChecked;
+      const result = await step(on, isAsked, isLight);
+      // A round that didn't look at storage says nothing about whether it answers again.
+      if (!isLight) retry = 0;
+      if (options.pollEvery && result.state !== "paused") {
+        const isTold = result.relay === "connected" && live.peers() > 0 && !result.fill;
+        schedule(isTold ? Math.max(options.pollEvery, LOOK_WITH_RELAY) : options.pollEvery);
+      }
       return result;
     } catch (error) {
       const base = { isWaiting: true, savedAt: status.savedAt };
@@ -331,6 +509,9 @@ export function createSync(options: SyncOptions): Sync {
 
   const disconnect = () => {
     stopTimer();
+    live.disconnect();
+    isChecked = false;
+    unconfirmedSince = null;
     connected = null;
     tags.clear();
     ownTag = undefined;
@@ -360,8 +541,22 @@ export function createSync(options: SyncOptions): Sync {
     },
     disconnect,
     round,
+    async fillFromStorage() {
+      await exclusive(async () => {
+        const state = await readState(database);
+        if (!state?.folder.fill) return;
+        // What has come is kept, and storage brings the rest.
+        state.folder.fill = null;
+        await database.batch([saveState(state)]);
+        tags.clear();
+      });
+      return round({ save: true });
+    },
+    async settled() {
+      await running.catch(() => {});
+    },
     changed() {
-      if (connected) schedule(AFTER_A_WRITE);
+      if (connected) schedule(live.peers() > 0 ? AFTER_A_WRITE_HEARD : AFTER_A_WRITE);
     },
     status: () => status,
     async name() {
@@ -431,6 +626,7 @@ export function createSync(options: SyncOptions): Sync {
     },
     async close() {
       stopTimer();
+      live.disconnect();
       connected = null;
       await running.catch(() => {});
     },

@@ -24,6 +24,13 @@ Encrypted sync for SQLite apps. Public and MIT licensed.
 - **A newer write never carries an older time** than the one it replaces, whatever the clocks say.
 - Only `keys.ts` touches encryption, and no readable text or unscrambled file name goes to storage.
 
+`relay/client.ts` keeps the connection to a room, and `relay/live.ts` holds what devices say through it. The folder `relay/` at the top is the server: it needs nothing outside itself, because Cloudflare's deploy button copies only that folder.
+
+- **The relay is only a shortcut.** Everything still arrives through storage without it.
+- **A device serves only devices a person allowed**, and every message is encrypted with the code's key.
+- **The room's name needs the storage too** (a random file there), so that someone with only the code can't listen.
+- **`relay/src/messages.ts` and `src/relay/messages.ts` are the same file.** A test compares them.
+
 `storage/` holds the adapters. `tests/servers/` are pretend WebDAV and S3 servers that misbehave on request; an adapter passes `STORAGE_CHECKS` against them.
 
 ## The conflict rules (`src/settle.ts`)

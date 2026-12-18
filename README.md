@@ -2,7 +2,7 @@
 
 Encrypted sync for SQLite apps, through storage your users already have. It asks before replacing anything.
 
-> **Early. Don't rely on it yet.** Devices can record, encrypt and sync changes, ask about conflicts and remove a lost device. WebDAV and S3 are built in, tested against pretend servers only so far. Everything may change, including the file format.
+> **Early. Don't rely on it yet.** Devices can record, encrypt and sync changes, ask about conflicts and remove a lost device. WebDAV and S3 are built in, tested against pretend servers only so far. The relay is tested in Cloudflare's local runtime only. Everything may change, including the file format.
 
 ## The idea
 
@@ -50,6 +50,12 @@ const s3 = s3Storage({ endpoint, bucket, region, fetch: signedFetch(keys, fetch)
 
 Both take the `fetch` to use, so your app decides where passwords live: `signedFetch` adds the S3 signature (`signS3` is exported too). A browser can use S3 when the bucket's CORS settings allow your site, with `Authorization` named among the allowed headers or `*` as AWS treats it. Most WebDAV services refuse requests from web pages.
 
+### The relay
+
+A code made with `newCode("relay.example.com")` carries a relay's address, and every device that types the code uses it. While another device is in the room, changes pass through the relay as well as the storage, and a new device is filled from one that is already set up. `status()` says how that is going, and `fillFromStorage()` stops waiting for the other device. Without a relay, or with it down, everything goes through storage.
+
+The relay itself is in [`relay/`](relay/), ready to put on your own Cloudflare account.
+
 ## What it won't do
 
 - Merge two versions of a text by itself, or support several people typing in one document at once.
@@ -61,6 +67,7 @@ You need Node 22 or newer and pnpm 10.
 
 ```bash
 pnpm install
+pnpm --dir relay install
 pnpm verify
 ```
 

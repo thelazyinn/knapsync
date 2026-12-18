@@ -77,10 +77,111 @@ export type ReadResult = {
   isUrgent: boolean;
 };
 
+/** Takes in what a device says about its folder, whether it came from storage or a relay. */
+export async function takeRecent(
+  context: Connected,
+  state: State,
+  recent: Recent,
+  /** Only who the device is, while this one is being filled by another. */
+  skipData = false,
+): Promise<ReadResult & { isComplete: boolean }> {
+  const { database } = context;
+  const id = recent.device;
+  const space = await context.keys.space();
+  const now = context.now();
+  const [known] = await database.query("SELECT * FROM knapsync_devices WHERE id = ?", [id]);
+  // 1: allowed by a person. 2: was already there when this device joined, so it is read, but
+  // not vouched for. A device that lists us has allowed us, which makes it one of the first.
+  const listsUs = recent.allowed.includes(state.deviceId);
+  let standing = known ? Number(known.isAllowed) : state.folder.isFirstRound ? 2 : 0;
+  if (standing === 2 && listsUs) standing = 1;
+  const isRemoved = known?.isRemoved === 1;
+  const wasOpened = Number(known?.openedAt ?? 0);
+  const seenAt = Number(known?.lastSeenAt ?? now);
+  const hasOpened = recent.openedAt !== wasOpened;
+  const isUrgent = !known || (hasOpened && now - seenAt > RESTING_AFTER);
+  const statements: SqlStatement[] = [
+    {
+      sql: `INSERT INTO knapsync_devices (id, name, isAllowed, openedAt, lastSeenAt)
+            VALUES (?, ?, ?, ?, ?) ON CONFLICT (id) DO UPDATE SET name = excluded.name,
+            isAllowed = excluded.isAllowed, openedAt = excluded.openedAt,
+            lastSeenAt = excluded.lastSeenAt`,
+      params: [id, recent.name, standing, recent.openedAt, hasOpened ? now : seenAt],
+    },
+  ];
+  if (standing === 0 || isRemoved) {
+    await database.batch(statements);
+    return { isUrgent, isComplete: false };
+  }
+  // What an allowed device has allowed or removed holds here too.
+  for (const other of standing === 1 ? recent.allowed : []) {
+    if (other === state.deviceId) continue;
+    statements.push({
+      sql: `INSERT INTO knapsync_devices (id, isAllowed, lastSeenAt) VALUES (?, 1, ?)
+            ON CONFLICT (id) DO UPDATE SET isAllowed = 1`,
+      params: [other, now],
+    });
+  }
+  for (const other of standing === 1 ? recent.removed : []) {
+    statements.push({
+      sql: `INSERT INTO knapsync_devices (id, isRemoved, lastSeenAt) VALUES (?, 1, ?)
+            ON CONFLICT (id) DO UPDATE SET isRemoved = 1`,
+      params: [other, now],
+    });
+  }
+  // Someone couldn't get these, so whoever has them stores them again.
+  statements.push({
+    sql: `UPDATE knapsync_files SET isUploaded = 0
+          WHERE isWanted = 0 AND hash IN (SELECT value FROM json_each(?))`,
+    params: [JSON.stringify(recent.wanted)],
+  });
+  if (skipData) {
+    await database.batch(statements);
+    return { isUrgent, isComplete: false };
+  }
+  statements.push(...coveredStatements(state, recent.covers));
+  const readSeq = Number(known?.readSeq ?? 0);
+  let isComplete = false;
+  // A lower number is an older copy of the file.
+  if (recent.seq >= readSeq) {
+    const { entries, upTo } = await entriesAfter(context, space, recent, readSeq);
+    isComplete = upTo >= recent.seq;
+    for (const entry of entries) statements.push(heldStatement(id, entry));
+    statements.push({
+      sql: "UPDATE knapsync_devices SET readSeq = ? WHERE id = ?",
+      params: [upTo, id],
+    });
+    if (isComplete) {
+      statements.push({
+        sql: "UPDATE knapsync_devices SET readChange = ?, seenJson = ? WHERE id = ?",
+        params: [recent.lastChange, JSON.stringify(recent.seen), id],
+      });
+    }
+  }
+  await database.batch(statements);
+  return { isUrgent, isComplete };
+}
+
+export const heldStatement = (deviceId: string, entry: Entry): SqlStatement => ({
+  sql: "INSERT INTO knapsync_held (deviceId, item, entryJson) VALUES (?, ?, ?)",
+  params: [deviceId, entry.item, JSON.stringify(entry)],
+});
+
+/** Changes of other devices that a folder says it includes. */
+export const coveredStatements = (state: State, covers: Record<string, number>): SqlStatement[] =>
+  Object.entries(covers)
+    .filter(([other]) => other !== state.deviceId)
+    .map(([other, number]) => ({
+      sql: `INSERT INTO knapsync_covered (deviceId, number) VALUES (?, ?)
+            ON CONFLICT (deviceId) DO UPDATE SET number = max(number, excluded.number)`,
+      params: [other, number],
+    }));
+
 export async function readOthers(
   context: Connected,
   state: State,
   tags: Tags,
+  skipData = false,
 ): Promise<ReadResult> {
   const { database, storage, keys } = context;
   const space = await keys.space();
@@ -107,88 +208,9 @@ export async function readOthers(
       ]);
     }
     if (!found || found === "same" || found.value.device !== id) continue;
-    const recent = found.value;
-    const now = context.now();
-    const [known] = await database.query("SELECT * FROM knapsync_devices WHERE id = ?", [id]);
-    // 1: allowed by a person. 2: was already there when this device joined, so it is read, but
-    // not vouched for. A device that lists us has allowed us, which makes it one of the first.
-    const listsUs = recent.allowed.includes(state.deviceId);
-    let standing = known ? Number(known.isAllowed) : state.folder.isFirstRound ? 2 : 0;
-    if (standing === 2 && listsUs) standing = 1;
-    const isRemoved = known?.isRemoved === 1;
-    const wasOpened = Number(known?.openedAt ?? 0);
-    const seenAt = Number(known?.lastSeenAt ?? now);
-    const hasOpened = recent.openedAt !== wasOpened;
-    if (!known) isUrgent = true;
-    else if (hasOpened && now - seenAt > RESTING_AFTER) isUrgent = true;
-    const statements: SqlStatement[] = [
-      {
-        sql: `INSERT INTO knapsync_devices (id, name, isAllowed, openedAt, lastSeenAt)
-              VALUES (?, ?, ?, ?, ?) ON CONFLICT (id) DO UPDATE SET name = excluded.name,
-              isAllowed = excluded.isAllowed, openedAt = excluded.openedAt,
-              lastSeenAt = excluded.lastSeenAt`,
-        params: [id, recent.name, standing, recent.openedAt, hasOpened ? now : seenAt],
-      },
-    ];
-    if (standing === 0 || isRemoved) {
-      await database.batch(statements);
-      continue;
-    }
-    // What an allowed device has allowed or removed holds here too.
-    for (const other of standing === 1 ? recent.allowed : []) {
-      if (other === state.deviceId) continue;
-      statements.push({
-        sql: `INSERT INTO knapsync_devices (id, isAllowed, lastSeenAt) VALUES (?, 1, ?)
-              ON CONFLICT (id) DO UPDATE SET isAllowed = 1`,
-        params: [other, now],
-      });
-    }
-    for (const other of standing === 1 ? recent.removed : []) {
-      statements.push({
-        sql: `INSERT INTO knapsync_devices (id, isRemoved, lastSeenAt) VALUES (?, 1, ?)
-              ON CONFLICT (id) DO UPDATE SET isRemoved = 1`,
-        params: [other, now],
-      });
-    }
-    // Someone couldn't get these, so whoever has them stores them again.
-    statements.push({
-      sql: `UPDATE knapsync_files SET isUploaded = 0
-            WHERE isWanted = 0 AND hash IN (SELECT value FROM json_each(?))`,
-      params: [JSON.stringify(recent.wanted)],
-    });
-    for (const [other, number] of Object.entries(recent.covers)) {
-      if (other === state.deviceId) continue;
-      statements.push({
-        sql: `INSERT INTO knapsync_covered (deviceId, number) VALUES (?, ?)
-              ON CONFLICT (deviceId) DO UPDATE SET number = max(number, excluded.number)`,
-        params: [other, number],
-      });
-    }
-    const readSeq = Number(known?.readSeq ?? 0);
-    let isComplete = false;
-    // A lower number is an older copy of the file.
-    if (recent.seq >= readSeq) {
-      const { entries, upTo } = await entriesAfter(context, space, recent, readSeq);
-      isComplete = upTo >= recent.seq;
-      for (const entry of entries) {
-        statements.push({
-          sql: "INSERT INTO knapsync_held (deviceId, item, entryJson) VALUES (?, ?, ?)",
-          params: [id, entry.item, JSON.stringify(entry)],
-        });
-      }
-      statements.push({
-        sql: "UPDATE knapsync_devices SET readSeq = ? WHERE id = ?",
-        params: [upTo, id],
-      });
-      if (isComplete) {
-        statements.push({
-          sql: "UPDATE knapsync_devices SET readChange = ?, seenJson = ? WHERE id = ?",
-          params: [recent.lastChange, JSON.stringify(recent.seen), id],
-        });
-      }
-    }
-    await database.batch(statements);
-    if (isComplete && found.tag) tags.set(path, found.tag);
+    const taken = await takeRecent(context, state, found.value, skipData);
+    isUrgent ||= taken.isUrgent;
+    if (taken.isComplete && found.tag) tags.set(path, found.tag);
   }
   return { isUrgent };
 }

@@ -38,6 +38,8 @@ export type Keys = {
   /** The folder in storage that belongs to this code. */
   space(): Promise<string>;
   roomId(): Promise<string>;
+  /** The relay's address that the code ends with, or "". */
+  relay(): Promise<string>;
 };
 
 export class CodeError extends Error {
@@ -132,7 +134,7 @@ export async function parseCode(input: string): Promise<ParsedCode> {
 }
 
 export async function keysFromCode(code: string): Promise<Keys> {
-  const { secret } = await parseCode(code);
+  const { secret, relay } = await parseCode(code);
   const root = await crypto.subtle.importKey("raw", own(secret), "HKDF", false, ["deriveBits"]);
   const derive = async (info: string, bytes: number) =>
     new Uint8Array(
@@ -206,5 +208,6 @@ export async function keysFromCode(code: string): Promise<Keys> {
     },
     space: async () => space,
     roomId: async () => room,
+    relay: async () => relay,
   };
 }

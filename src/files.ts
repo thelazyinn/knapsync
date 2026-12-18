@@ -2,7 +2,7 @@
 import type { Connected } from "./context.js";
 import { FILE_PART, paths } from "./format.js";
 
-const partsOf = (size: number) => Math.max(1, Math.ceil(size / FILE_PART));
+export const partsOf = (size: number) => Math.max(1, Math.ceil(size / FILE_PART));
 
 /**
  * Stores every file storage doesn't have yet. It runs before the changes that use them are
@@ -37,7 +37,7 @@ export async function uploadFiles({ database, files, storage, keys }: Connected)
 }
 
 async function fetchFile(context: Connected, hash: string, size: number): Promise<boolean> {
-  const { files, storage, keys, database, schema } = context;
+  const { storage, keys } = context;
   const space = await keys.space();
   const name = await keys.fileName(hash);
   const parts: Uint8Array<ArrayBuffer>[] = [];
@@ -52,6 +52,15 @@ async function fetchFile(context: Connected, hash: string, size: number): Promis
       return false;
     }
   }
+  return storeFile(context, hash, parts);
+}
+
+/** Puts the parts together and keeps them. False when they don't make the file asked for. */
+export async function storeFile(
+  { files, database, schema }: Connected,
+  hash: string,
+  parts: Uint8Array<ArrayBuffer>[],
+): Promise<boolean> {
   const { table, hash: column, columns } = schema.fileTable;
   const [row] = columns.includes("mimeType")
     ? await database.query(`SELECT mimeType FROM ${table} WHERE ${column} = ?`, [hash])

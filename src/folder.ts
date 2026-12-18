@@ -14,6 +14,7 @@ import {
 } from "./format.js";
 import { readValues, removedDevices } from "./items.js";
 import { fileRefs } from "./pack.js";
+import { open } from "./read.js";
 import type { Change, Head } from "./settle.js";
 import { readRows, splitKey } from "./tables.js";
 
@@ -34,9 +35,12 @@ export async function newsOf(context: Connected, state: State): Promise<News> {
   const devices = await context.database.query(
     "SELECT id, isAllowed, isRemoved, readChange FROM knapsync_devices ORDER BY id",
   );
-  const wanted = await context.database.query(
-    "SELECT hash FROM knapsync_files WHERE isWanted = 1 ORDER BY hash",
-  );
+  // While another device is filling this one, what hasn't come yet isn't missing from storage.
+  const wanted = state.folder.fill
+    ? state.folder.fill.skipped.map((hash) => ({ hash }))
+    : await context.database.query(
+        "SELECT hash FROM knapsync_files WHERE isWanted = 1 ORDER BY hash",
+      );
   const active = devices.filter((d) => d.isAllowed && !d.isRemoved);
   // What was read but couldn't be applied yet doesn't count as seen.
   const held = new Set(
@@ -64,6 +68,27 @@ export const hasNews = (state: State, news: News) =>
   state.folder.seq > state.folder.published.seq ||
   state.folder.published.news !== JSON.stringify(news);
 
+const recentOf = (state: State, news: News, folder: Folder, entries: Entry[]): Recent => ({
+  device: state.deviceId,
+  ...news,
+  covers: folder.covers,
+  lastChange: state.lastChange,
+  seq: folder.seq,
+  base: folder.base,
+  logs: folder.logs,
+  entries,
+});
+
+/** What this device's `recent` would say now, with what isn't in a numbered file yet. */
+export async function currentRecent(context: Connected, state: State, news: News): Promise<Recent> {
+  const rows = await context.database.query(
+    "SELECT entryJson FROM knapsync_outbox WHERE seq > ? ORDER BY seq",
+    [state.folder.loggedSeq],
+  );
+  const entries = rows.map((row) => JSON.parse(String(row.entryJson)) as Entry);
+  return recentOf(state, news, state.folder, entries);
+}
+
 async function writeRecent(
   context: Connected,
   state: State,
@@ -71,16 +96,7 @@ async function writeRecent(
   folder: Folder,
   entries: Entry[],
 ) {
-  const recent: Recent = {
-    device: state.deviceId,
-    ...news,
-    covers: folder.covers,
-    lastChange: state.lastChange,
-    seq: folder.seq,
-    base: folder.base,
-    logs: folder.logs,
-    entries,
-  };
+  const recent = recentOf(state, news, folder, entries);
   const space = await context.keys.space();
   return put(context, paths(space).recent(state.deviceId), recent);
 }
@@ -151,10 +167,11 @@ type Own = {
 };
 
 /**
- * The other devices whose own folder here holds their rows, so that `base` can leave those out.
- * Not one that was removed, nor one with no folder, as after the storage was emptied or changed.
+ * How far each other device's own folder here holds its changes, so that `base` can leave those
+ * rows out. A change that only came through a relay isn't there yet. Nothing for a removed device,
+ * nor for one with no folder, as after the storage was emptied or changed.
  */
-async function presentDevices(context: Connected, state: State): Promise<string> {
+async function storedChanges(context: Connected, state: State): Promise<string> {
   const folder = paths(await context.keys.space()).devices;
   const removed = await removedDevices(context);
   const ids = (await context.storage.list(folder))
@@ -162,18 +179,45 @@ async function presentDevices(context: Connected, state: State): Promise<string>
     .filter((parts) => parts.length === 2 && parts[1] === "recent")
     .map((parts) => parts[0] as string)
     .filter((id) => id !== state.deviceId && !removed.has(id));
-  return JSON.stringify(ids);
+  const stored: Record<string, number> = {};
+  for (const id of ids) {
+    const found = await open<Recent>(context, paths(await context.keys.space()).recent(id));
+    if (found && found !== "same") stored[id] = found.value.lastChange;
+  }
+  return JSON.stringify(stored);
 }
 
-/** Each item's version, with every row whose writer isn't among `present`. */
-async function baseEntries(context: Connected, present: string): Promise<Entry[]> {
+/** Every item with a version, in the order they can be written. */
+export async function itemNames({ database, schema }: Connected): Promise<string[]> {
+  const rows = await database.query(
+    "SELECT item FROM knapsync_items UNION SELECT item FROM knapsync_rows",
+  );
+  return rows
+    .map((row) => String(row.item))
+    .filter((name) => schema.kindOf(name))
+    .sort((a, b) => schema.rank(a) - schema.rank(b) || (a < b ? -1 : a > b ? 1 : 0));
+}
+
+/** Each item's version, with every row its writer's own folder doesn't hold. */
+export async function baseEntries(
+  context: Connected,
+  stored: string,
+  names?: string[],
+): Promise<Entry[]> {
   const { database } = context;
+  const only = names ? JSON.stringify(names) : null;
   const rows = (await database.query(
     `SELECT item, key, part, deviceId, number, sortOrder, at FROM knapsync_rows
-     WHERE deviceId NOT IN (SELECT value FROM json_each(?))`,
-    [present],
+     WHERE NOT EXISTS (SELECT 1 FROM json_each(?1) AS s
+       WHERE s.key = knapsync_rows.deviceId AND s.value >= knapsync_rows.number)
+     AND (?2 IS NULL OR item IN (SELECT value FROM json_each(?2)))`,
+    [stored, only],
   )) as unknown as Own[];
-  const heads = await database.query("SELECT item, headJson FROM knapsync_items");
+  const heads = await database.query(
+    `SELECT item, headJson FROM knapsync_items
+     WHERE ?1 IS NULL OR item IN (SELECT value FROM json_each(?1))`,
+    [only],
+  );
   const items = new Map<string, { head?: Head; rows: Own[] }>(
     heads.map((row) => [
       String(row.item),
@@ -230,11 +274,13 @@ async function baseEntries(context: Connected, present: string): Promise<Entry[]
 }
 
 /** For each device whose rows the base holds, how far that reaches. */
-async function coversOf(context: Connected, present: string): Promise<Record<string, number>> {
+async function coversOf(context: Connected, stored: string): Promise<Record<string, number>> {
   const rows = await context.database.query(
     `SELECT id, readChange FROM knapsync_devices WHERE readChange > 0
-     AND id NOT IN (SELECT value FROM json_each(?)) AND id NOT IN (SELECT deviceId FROM knapsync_held)`,
-    [present],
+     AND NOT EXISTS (SELECT 1 FROM json_each(?) AS s
+       WHERE s.key = knapsync_devices.id AND s.value >= knapsync_devices.readChange)
+     AND id NOT IN (SELECT deviceId FROM knapsync_held)`,
+    [stored],
   );
   return Object.fromEntries(rows.map((row) => [String(row.id), Number(row.readChange)]));
 }
@@ -251,17 +297,17 @@ export async function tidy(context: Connected, state: State): Promise<string | u
   const news = await newsOf(context, state);
   const folder: Folder = { ...state.folder, garbage: [] };
   const n = folder.nextFile++;
-  const present = await presentDevices(context, state);
+  const stored = await storedChanges(context, state);
   await put(context, paths(space).base(state.deviceId, n), {
     upTo: folder.seq,
-    entries: await baseEntries(context, present),
+    entries: await baseEntries(context, stored),
   } satisfies BaseFile);
   folder.garbage = [
     ...(folder.base ? [paths(space).base(state.deviceId, folder.base.n)] : []),
     ...folder.logs.map((log) => paths(space).log(state.deviceId, log.n)),
   ];
   folder.base = { n, upTo: folder.seq };
-  folder.covers = await coversOf(context, present);
+  folder.covers = await coversOf(context, stored);
   folder.logs = [];
   folder.loggedSeq = folder.seq;
   folder.needsTidy = false;

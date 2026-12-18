@@ -59,6 +59,8 @@ export const paths = (space: string) => ({
   base: (device: string, n: number) => `${space}/devices/${device}/${numbered("base", n)}`,
   /** Says that the devices now use another code. */
   moved: `${space}/devices/moved`,
+  /** Part of the relay room's name, so that the code alone doesn't find the room. */
+  room: `${space}/devices/room`,
   files: `${space}/files/`,
   filePart: (name: string, part: number) => `${space}/files/${name}/${part}`,
 });
