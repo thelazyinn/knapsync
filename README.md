@@ -2,7 +2,7 @@
 
 Encrypted sync for SQLite apps, through storage your users already have. It asks before replacing anything.
 
-> **Early. Don't rely on it yet.** There is no code here so far. The design is done and building starts now. Everything may change, including the file format.
+> **Early. Don't rely on it yet.** So far only the conflict rules exist: nothing is recorded, encrypted or stored yet. Everything may change, including the file format.
 
 ## The idea
 
@@ -29,6 +29,17 @@ knapsync notices changes, encrypts and sends them, finds conflicts, and hands yo
 
 - Merge two versions of a text by itself, or support several people typing in one document at once.
 - Work with databases other than SQLite, at least at first.
+
+## Working on it
+
+You need Node 22 or newer and pnpm 10.
+
+```bash
+pnpm install
+pnpm verify
+```
+
+The conflict rules are in [`src/settle.ts`](src/settle.ts). Their test runs thousands of random edits, deletes, syncs and answers on pretend devices, and checks that they end up the same.
 
 ## Who is building it
 
