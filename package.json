@@ -22,6 +22,16 @@
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"
     },
+    "./s3": {
+      "knapsync-source": "./src/storage/s3.ts",
+      "types": "./dist/storage/s3.d.ts",
+      "import": "./dist/storage/s3.js"
+    },
+    "./webdav": {
+      "knapsync-source": "./src/storage/webdav.ts",
+      "types": "./dist/storage/webdav.d.ts",
+      "import": "./dist/storage/webdav.js"
+    },
     "./testing": {
       "knapsync-source": "./src/testing.ts",
       "types": "./dist/testing.d.ts",

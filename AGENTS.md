@@ -24,6 +24,8 @@ Encrypted sync for SQLite apps. Public and MIT licensed.
 - **A newer write never carries an older time** than the one it replaces, whatever the clocks say.
 - Only `keys.ts` touches encryption, and no readable text or unscrambled file name goes to storage.
 
+`storage/` holds the adapters. `tests/servers/` are pretend WebDAV and S3 servers that misbehave on request; an adapter passes `STORAGE_CHECKS` against them.
+
 ## The conflict rules (`src/settle.ts`)
 
 These must stay true. `tests/settle.test.ts` checks them with random devices, and `tests/conflicts.test.ts` checks them through real databases and files.

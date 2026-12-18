@@ -2,7 +2,15 @@
 import { positionStatements, stampNew } from "./apply.js";
 import { type Connected, readState, saveState } from "./context.js";
 import type { SqlStatement } from "./database.js";
-import { deviceOf, type Loaded, loadItem, removedDevices, restored, saveItem } from "./items.js";
+import {
+  deviceOf,
+  type Loaded,
+  loadItem,
+  removedDevices,
+  restored,
+  saveItem,
+  writers,
+} from "./items.js";
 import type { RowValue, SyncKind } from "./kinds.js";
 import { append } from "./outbox.js";
 import { entryOf, fileRefs, packPending } from "./pack.js";
@@ -31,6 +39,9 @@ export type Question = {
   canKeepBoth: boolean;
   /** The names of the devices whose changes are on the other side. */
   devices: string[];
+  /** When each side's differing rows were written, by the writer's clock. Only for showing. */
+  mineAt?: number;
+  theirsAt?: number;
   /** The rows that differ, as they are here and as the other side has them. */
   mine: RowValue[];
   theirs: RowValue[];
@@ -82,6 +93,11 @@ async function questionAbout(context: Connected, name: string): Promise<Question
   const authors = devices.filter(
     (d) => (found.head.version[String(d.id)] ?? 0) > (version[String(d.id)] ?? 0),
   );
+  const written = await writers(context, name, "main");
+  const incoming = [...loaded.item.aside.values()]
+    .filter((change) => change.rows.some((row) => differ.includes(row.key)))
+    .map((change) => change.at ?? 0);
+  const latest = (times: number[]) => (times.length ? Math.max(...times) : 0) || undefined;
   const { id } = splitItem(name);
   return {
     item: name,
@@ -93,6 +109,8 @@ async function questionAbout(context: Connected, name: string): Promise<Question
     canAccept: found.canAccept,
     canKeepBoth: kind.keepBoth !== undefined,
     devices: authors.map((d) => String(d.name)),
+    mineAt: latest(differ.map((key) => written.get(key)?.at ?? 0)),
+    theirsAt: latest(incoming),
     mine: side(mine),
     theirs: side(theirs),
   };

@@ -2,11 +2,11 @@
 
 Encrypted sync for SQLite apps, through storage your users already have. It asks before replacing anything.
 
-> **Early. Don't rely on it yet.** Devices can record, encrypt and sync changes, ask about conflicts and remove a lost device, through a storage kept in memory for tests. No real storage service works yet. Everything may change, including the file format.
+> **Early. Don't rely on it yet.** Devices can record, encrypt and sync changes, ask about conflicts and remove a lost device. WebDAV and S3 are built in, tested against pretend servers only so far. Everything may change, including the file format.
 
 ## The idea
 
-- **No server of yours holds user data.** Changes are saved to the user's own storage. WebDAV, S3 and Google Drive are planned first, and other services can be added.
+- **No server of yours holds user data.** Changes are saved to the user's own storage. WebDAV and S3 work now, Google Drive is planned, and other services can be added.
 - **Encrypted on the device.** The storage service only sees unreadable files.
 - **It asks.** When two devices changed the same thing, the user chooses. Nothing is overwritten silently.
 - **Fast when devices are open together.** An optional relay passes encrypted changes between them and keeps nothing. You can run your own.
@@ -37,6 +37,18 @@ await sync.round();
 `sync.questions()` lists what the user has to decide and `sync.answer()` applies the choice.
 
 `database` runs SQL in one transaction, `files` keeps your app's files by fingerprint, and `storage` can list, read, write and delete. To add a service, write a `SyncStorage` and run `STORAGE_CHECKS` from `knapsync/testing` against it.
+
+### Storage that comes with it
+
+```ts
+import { s3Storage } from "knapsync/s3";
+import { basicAuth, webdavStorage } from "knapsync/webdav";
+
+const dav = webdavStorage({ url, fetch: basicAuth(name, password, fetch) });
+const s3 = s3Storage({ endpoint, bucket, region, fetch: signedFetch(keys, fetch) });
+```
+
+Both take the `fetch` to use, so your app decides where passwords live: `signedFetch` adds the S3 signature (`signS3` is exported too). A browser can use S3 when the bucket's CORS settings allow your site, with `Authorization` named among the allowed headers or `*` as AWS treats it. Most WebDAV services refuse requests from web pages.
 
 ## What it won't do
 

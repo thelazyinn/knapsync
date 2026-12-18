@@ -89,6 +89,8 @@ export type Sync = {
   /** The app wrote something. */
   changed(): void;
   status(): Status;
+  /** What this device is called. Null when sync isn't set up. */
+  name(): Promise<string | null>;
   devices(): Promise<Device[]>;
   allow(deviceId: string): Promise<Status>;
   questions(): Promise<Question[]>;
@@ -362,6 +364,9 @@ export function createSync(options: SyncOptions): Sync {
       if (connected) schedule(AFTER_A_WRITE);
     },
     status: () => status,
+    async name() {
+      return (await isInstalled(database)) ? ((await readState(database))?.name ?? null) : null;
+    },
     async devices() {
       if (!(await isInstalled(database))) return [];
       const rows = await database.query(
