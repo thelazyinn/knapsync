@@ -1,0 +1,17 @@
+{
+  "name": "knapsync-relay",
+  "version": "0.0.0",
+  "private": true,
+  "description": "A small relay that passes encrypted messages between your own devices",
+  "license": "MIT",
+  "type": "module",
+  "packageManager": "pnpm@10.32.1",
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "test": "node --test test/relay.test.mjs"
+  },
+  "devDependencies": {
+    "wrangler": "4.176.0"
+  }
+}

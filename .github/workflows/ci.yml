@@ -24,4 +24,5 @@ jobs:
           cache: pnpm
 
       - run: pnpm install --frozen-lockfile
+      - run: pnpm --dir relay install --frozen-lockfile
       - run: pnpm verify

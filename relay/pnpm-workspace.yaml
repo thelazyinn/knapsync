@@ -1,0 +1,5 @@
+# Makes this folder its own workspace: Cloudflare's button copies only the folder.
+onlyBuiltDependencies:
+  - esbuild
+  - sharp
+  - workerd

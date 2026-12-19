@@ -2,13 +2,13 @@
 
 Encrypted sync for SQLite apps, through storage your users already have. It asks before replacing anything.
 
-> **Early. Don't rely on it yet.** So far only the conflict rules exist: nothing is recorded, encrypted or stored yet. Everything may change, including the file format.
+> **Early. Don't rely on it yet.** Devices can record, encrypt and sync changes, ask about conflicts and remove a lost device. WebDAV and S3 are built in, tested against pretend servers only so far. The relay is tested in Cloudflare's local runtime only. Everything may change, including the file format.
 
 ## The idea
 
-- **No server of yours holds user data.** Changes are saved to the user's own storage. WebDAV, S3 and Google Drive are planned first, and other services can be added.
+- **No server of yours holds user data.** Changes are saved to the user's own storage. WebDAV and S3 work now, Google Drive is planned, and other services can be added.
 - **Encrypted on the device.** The storage service only sees unreadable files.
-- **It asks.** When two devices changed the same thing, the user chooses. Nothing is overwritten silently.
+- **It asks.** When two devices changed the same thing, the user chooses. Once they have chosen, the other devices take that answer and say so.
 - **Fast when devices are open together.** An optional relay passes encrypted changes between them and keeps nothing. You can run your own.
 - **Files too.** Pictures, sounds or anything else.
 
@@ -25,6 +25,43 @@ You describe your data once: which tables sync, what counts as one item, and wha
 
 knapsync notices changes, encrypts and sends them, finds conflicts, and hands your app the question. Your app draws the screen.
 
+## Using it
+
+```ts
+const sync = createSync({ database, files, kinds, fileTable });
+await sync.setUp("My laptop"); // starts noting changes
+sync.connect(storage, await keysFromCode(code));
+await sync.round();
+```
+
+`sync.questions()` lists what the user has to decide and `sync.answer()` applies the choice.
+
+`database` runs SQL in one transaction, `files` keeps your app's files by fingerprint, and `storage` can list, read, write and delete. To add a service, write a `SyncStorage` and run `STORAGE_CHECKS` from `knapsync/testing` against it.
+
+### Storage that comes with it
+
+```ts
+import { s3Storage } from "knapsync/s3";
+import { basicAuth, webdavStorage } from "knapsync/webdav";
+
+const dav = webdavStorage({ url, fetch: basicAuth(name, password, fetch) });
+const s3 = s3Storage({ endpoint, bucket, region, fetch: signedFetch(keys, fetch) });
+```
+
+Both take the `fetch` to use, so your app decides where passwords live: `signedFetch` adds the S3 signature (`signS3` is exported too). A browser can use S3 when the bucket's CORS settings allow your site, with `Authorization` named among the allowed headers or `*` as AWS treats it. Most WebDAV services refuse requests from web pages.
+
+### The relay
+
+A code made with `newCode("relay.example.com")` carries a relay's address, and every device that types the code uses it. While another device is in the room, changes pass through the relay as well as the storage, and a new device is filled from one that is already set up. `status()` says how that is going, and `fillFromStorage()` stops waiting for the other device. Without a relay, or with it down, everything goes through storage.
+
+`listen(true)` joins the room even when no other device is known, for a screen where a new device is expected, and `listen(false)` leaves it again.
+
+The relay itself is in [`relay/`](relay/), ready to put on your own Cloudflare account.
+
+### Keeping the code in storage
+
+`wrapCode(code, passphrase)` locks a code with a passphrase (PBKDF2 and AES-GCM) into bytes an app can leave in the storage, and `unwrapCode(bytes, passphrase)` opens them, or throws `PassphraseError`. A new device then needs only the storage sign-in and the passphrase.
+
 ## What it won't do
 
 - Merge two versions of a text by itself, or support several people typing in one document at once.
@@ -36,6 +73,7 @@ You need Node 22 or newer and pnpm 10.
 
 ```bash
 pnpm install
+pnpm --dir relay install
 pnpm verify
 ```
 

@@ -11,20 +11,46 @@ Encrypted sync for SQLite apps. Public and MIT licensed.
 - **Tests** use no network and no sleeps. Random tests use fixed seeds.
 - Imports inside `src/` end in `.js`.
 
+## The layers
+
+`recording.ts` and `triggers.ts` note what changed, `pack.ts` turns it into changes, `folder.ts` and `files.ts` write them, `read.ts` and `apply.ts` take in the others', `questions.ts` asks the user and applies the answer, and `sync.ts` runs these one round at a time.
+
+- **A missing, damaged or old file says nothing.** It is tried again, and never counts as a delete.
+- **A file is stored before the change that uses it.**
+- **A crash at any point loses nothing:** local state moves on only after storage was written.
+- **`base` leaves out a row only when its writer has a folder of its own in the storage** and wasn't removed.
+- **Nothing is half applied.** A table or column the app doesn't know keeps the change waiting for an update, and a row waits for the row it points at.
+- **A removed device can still read the old space**, so nothing is written there once it is marked as moved.
+- **A newer write never carries an older time** than the one it replaces, whatever the clocks say.
+- Only `keys.ts` touches encryption, and no readable text or unscrambled file name goes to storage.
+
+`relay/client.ts` keeps the connection to a room, and `relay/live.ts` holds what devices say through it. The folder `relay/` at the top is the server: it needs nothing outside itself, because Cloudflare's deploy button copies only that folder.
+
+- **The relay is only a shortcut.** Everything still arrives through storage without it.
+- **A device serves only devices a person allowed**, and every message is encrypted with the code's key.
+- **`passphrase.ts` is the only place a code is locked with a passphrase.** It is NFKC-normalised and trimmed, the rounds are written into the bytes and capped on reading, and a wrong passphrase throws `PassphraseError`, never garbage.
+- **The Drive adapter keeps the folder in memory and reads its change feed.** A listing never answers "same" for a read; only a fresh check does. A name missing from a listing under 30 seconds old is created without a lookup.
+- **The room's name needs the storage too** (a random file there), so that someone with only the code can't listen.
+- **`relay/src/messages.ts` and `src/relay/messages.ts` are the same file.** A test compares them.
+
+`storage/` holds the adapters. `tests/servers/` are pretend WebDAV and S3 servers that misbehave on request; an adapter passes `STORAGE_CHECKS` against them.
+
 ## The conflict rules (`src/settle.ts`)
 
-These must stay true. `tests/settle.test.ts` checks them with random devices.
+These must stay true. `tests/settle.test.ts` checks them with random devices, and `tests/conflicts.test.ts` checks them through real databases and files.
 
 - Devices that have synced and answered everything hold the same content, and so does a device that joins later.
-- A device never loses its own change without being asked. `switchTo` is the only place that applies or takes back changes, and it throws if this would happen.
+- A device never loses a change the other side hasn't seen without being asked. A change the answering device saw and chose against is replaced without a question, and the app is told (`replaced`). `switchTo` is the only place that applies or takes back changes, and it throws if an unseen change would be lost.
 - Deleting wins without a question, and a deleted item's id is never used again.
-- A question survives the other side writing more: it rides on `asks`, not on the newest change alone.
+- A question survives the other side writing more: every version waiting is kept, not only the newest change.
 - A choice the rules make by themselves is sent to the other devices, or a device that joins later never learns it.
 - An answer is always a new change, even when it repeats no row.
+- An answer says which question it is for. One that has changed since is not applied.
+- The rows of one change can arrive in parts, from different files, and are merged.
+- A device sends rows again when taking a change back puts an earlier one of its own in place.
+- Old values are cleared once every device has the change. Which changes were made is kept, and a row that can't be put back is saved as a new change.
 
-After changing a rule, also run the random test with many more seeds than CI does.
-
-Only "ask" and "keep both" exist. "Newest wins", things that may come back under the same id, and settings that go back to a default aren't written yet.
+After changing a rule, or how files are written or merged, also run the random tests with many more seeds than CI does: `KNAPSYNC_RUNS=2000 pnpm vitest run tests/conflicts.test.ts`.
 
 ## Commands
 

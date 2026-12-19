@@ -45,24 +45,31 @@ describe("the conflict rules", () => {
     expect(b.shown("note")).toEqual({ title: "From b" });
   });
 
-  it("asks the other device to confirm a choice before replacing its change", () => {
+  it("replaces a change the other device chose against, without asking", () => {
     const [a, b] = conflict();
     a.answer("note", "mine");
     b.sync(["a"]);
-    expect(b.shown("note")).toEqual({ title: "From b" });
-    expect(b.question("note")).toMatchObject({ mustAnswer: true, canAccept: true });
-    b.answer("note", "accept");
     expect(b.shown("note")).toEqual({ title: "From a" });
+    expect(b.question("note")).toBeNull();
   });
 
-  it("still asks when the choosing device has made another change since", () => {
+  it("still asks when this device made another change after the question", () => {
+    const [a, b] = conflict();
+    a.answer("note", "mine");
+    b.edit("note", "body", "Typed since");
+    b.sync(["a"]);
+    expect(b.shown("note")).toEqual({ body: "Typed since", title: "From b" });
+    expect(b.question("note")?.mustAnswer).toBe(true);
+  });
+
+  it("follows the choosing device's later changes too", () => {
     const [a, b] = conflict();
     a.answer("note", "mine");
     a.edit("note", "body", "More");
     a.sync([]);
     b.sync(["a"]);
-    expect(b.shown("note")).toEqual({ title: "From b" });
-    expect(b.question("note")?.mustAnswer).toBe(true);
+    expect(b.shown("note")).toEqual({ body: "More", title: "From a" });
+    expect(b.question("note")).toBeNull();
   });
 
   it("keeps both versions of a row", () => {
@@ -70,7 +77,6 @@ describe("the conflict rules", () => {
     a.answer("note", "both");
     expect(a.shown("note")).toEqual({ title: "From a", "title~From b": "From b" });
     b.sync(["a"]);
-    b.answer("note", "accept");
     expect(b.shown("note")).toEqual(a.shown("note"));
   });
 
@@ -83,8 +89,7 @@ describe("the conflict rules", () => {
     a.sync(["b"]);
     a.answer("note", "both");
     b.sync(["a"]);
-    expect(b.question("note")?.canAccept).toBe(true);
-    b.answer("note", "accept");
+    expect(b.question("note")).toBeNull();
     expect(b.shown("note")).toEqual({ body: "From a", footer: "From b", title: "Plan" });
   });
 
@@ -133,7 +138,7 @@ describe("the conflict rules", () => {
   });
 
   it("holds a version back until everything it builds on was read", () => {
-    const head = { version: { a: 2, b: 1 }, dropped: [], deleted: false, asks: {} };
+    const head = { version: { a: 2, b: 1 }, dropped: [], deleted: false };
     expect(isReady(head, "b", { a: 1 })).toBe(false);
     expect(isReady(head, "b", { a: 2 })).toBe(true);
   });

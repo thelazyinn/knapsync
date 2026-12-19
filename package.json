@@ -21,6 +21,26 @@
       "knapsync-source": "./src/index.ts",
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"
+    },
+    "./s3": {
+      "knapsync-source": "./src/storage/s3.ts",
+      "types": "./dist/storage/s3.d.ts",
+      "import": "./dist/storage/s3.js"
+    },
+    "./webdav": {
+      "knapsync-source": "./src/storage/webdav.ts",
+      "types": "./dist/storage/webdav.d.ts",
+      "import": "./dist/storage/webdav.js"
+    },
+    "./drive": {
+      "knapsync-source": "./src/storage/drive.ts",
+      "types": "./dist/storage/drive.d.ts",
+      "import": "./dist/storage/drive.js"
+    },
+    "./testing": {
+      "knapsync-source": "./src/testing.ts",
+      "types": "./dist/testing.d.ts",
+      "import": "./dist/testing.js"
     }
   },
   "scripts": {
@@ -29,7 +49,11 @@
     "test": "vitest run",
     "lint": "biome check .",
     "format": "biome check --write .",
-    "verify": "pnpm lint && pnpm typecheck && pnpm test && pnpm build"
+    "test:relay": "pnpm --dir relay test",
+    "verify": "pnpm lint && pnpm typecheck && pnpm test && pnpm test:relay && pnpm build"
+  },
+  "dependencies": {
+    "fflate": "0.8.4"
   },
   "devDependencies": {
     "@biomejs/biome": "^2.4.0",
