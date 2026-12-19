@@ -1,6 +1,7 @@
 /** The loop: pack, read the others, apply, save. One round runs at a time. */
 import { applyHeld, clearOld } from "./apply.js";
 import {
+  type Activity,
   type Connected,
   type Context,
   type Files,
@@ -38,6 +39,8 @@ const DAY = 24 * 60 * 60 * 1000;
 const utf8 = new TextEncoder();
 /** Writes come in bursts, so a round waits for the burst to end. */
 const AFTER_A_WRITE = 2_000;
+/** Files removed together when a device is removed. */
+const DELETE_AT_ONCE = 6;
 /** Someone is waiting on the other side of a relay, so the wait is shorter. */
 const AFTER_A_WRITE_HEARD = 300;
 
@@ -50,7 +53,9 @@ export type Reason =
   /** Something that arrived couldn't be written here. */
   | "apply"
   /** A device was removed, or the code changed: type the new one. */
-  | "moved";
+  | "moved"
+  /** This device was removed by the others. It can't type the new code. */
+  | "removed";
 
 export type Status = {
   state: "off" | "ready" | "loading" | "paused" | "problem";
@@ -63,6 +68,12 @@ export type Status = {
   questions?: number;
   /** The relay, when the sync code names one and another device is set up. */
   relay?: "connected" | "old" | "unreachable";
+  /** This device hasn't finished its first look at the storage, so it may not hold everything yet. */
+  isFirstRound?: boolean;
+  /** Devices that have joined and wait to be allowed. Changing it is what tells a screen to look. */
+  unallowed?: number;
+  /** What a round is doing now, while it runs. */
+  activity?: Activity;
   /** A new device being sent everything by another one. */
   fill?: {
     /** No device that can send it is in the room. */
@@ -95,8 +106,11 @@ export type SyncOptions = {
   limits?: Limits;
   /** Without a relay, how often to look for news. */
   pollEvery?: number;
-  /** Rows of these items changed here, or their files arrived. */
-  onChange?(items: string[]): void;
+  /**
+   * Rows of these items changed here, or their files arrived. `replaced` lists the items where
+   * another device's choice took the place of a change made here.
+   */
+  onChange?(items: string[], replaced: string[]): void;
   onStatus?(status: Status): void;
 };
 
@@ -112,8 +126,15 @@ export type Sync = {
   round(options?: { save?: boolean }): Promise<Status>;
   /** Gets everything from storage, when no other device is there to send it. */
   fillFromStorage(): Promise<Status>;
+  /**
+   * Stays in the relay room although no other device is known yet, so a new device is heard at
+   * once. For while the screen that allows devices is open.
+   */
+  listen(isOn: boolean): void;
   /** Waits for what is under way. */
   settled(): Promise<void>;
+  /** Whether this device has yet to finish its first round, as after joining. */
+  isFirstRound(): Promise<boolean>;
   /** The app wrote something. */
   changed(): void;
   status(): Status;
@@ -125,9 +146,10 @@ export type Sync = {
   answer(item: string, choice: Choice, revision: string): Promise<Status>;
   /**
    * Stops listening to a device and empties the storage space. Connect again with a new code
-   * afterwards; the other devices are told to type it.
+   * afterwards; the other devices are told to type it. With no device, everyone moves on and
+   * nobody is removed, as when the passphrase was lost.
    */
-  removeDevice(deviceId: string): Promise<void>;
+  removeDevice(deviceId: string | null): Promise<void>;
   /** Forgets everything about sync on this device. */
   leave(): Promise<void>;
   /** Files to keep although no row of the app may point at them. */
@@ -145,6 +167,9 @@ export function createSync(options: SyncOptions): Sync {
     files: options.files,
     schema: new Schema(options.kinds, options.fileTable),
     now: options.now ?? (() => Date.now()),
+    progress: (activity) => {
+      if (status.state === "ready" || status.state === "loading") report({ ...status, activity });
+    },
   };
   const setTimer =
     options.setTimer ??
@@ -165,6 +190,7 @@ export function createSync(options: SyncOptions): Sync {
   let isChecked = false;
   let unconfirmedSince: number | null = null;
   let isArrivalQueued = false;
+  let isListening = false;
 
   const stopTimer = () => {
     cancel?.();
@@ -324,7 +350,7 @@ export function createSync(options: SyncOptions): Sync {
     const [other] = await database.query(
       "SELECT 1 AS x FROM knapsync_devices WHERE isRemoved = 0 LIMIT 1",
     );
-    if (!address || !(other || state.folder.fill)) return live.disconnect();
+    if (!address || !(other || state.folder.fill || isListening)) return live.disconnect();
     const room = await roomName(on, state, await on.keys.space());
     // Turned off or changed while this round was looking.
     if (room && connected === on) live.connect(address, room);
@@ -341,6 +367,7 @@ export function createSync(options: SyncOptions): Sync {
     const address = await on.keys.relay();
     let own: "mine" | "gone" = "mine";
     if (!isArrival) {
+      on.progress?.({ step: "storage" });
       const found = await ownFolder(on, state);
       if (found === "overtaken") {
         const { savedAt } = state.folder;
@@ -348,7 +375,7 @@ export function createSync(options: SyncOptions): Sync {
       }
       own = found;
       // Looked at before anything is written again: a removed device can read the old space.
-      if (own === "gone") await checkMoved(on);
+      if (own === "gone") await checkMoved(on, state.deviceId);
     }
     const now = context.now();
     if (now - state.folder.openedAt >= DAY) {
@@ -383,14 +410,14 @@ export function createSync(options: SyncOptions): Sync {
     state = (await readState(database)) as State;
     const { fill } = state.folder;
     const isAwaited = fill !== null && fill !== undefined && !fill.hasItems;
-    const applied = isAwaited ? { items: [] } : await applyHeld(on, state);
+    const applied = isAwaited ? { items: [], replaced: [] } : await applyHeld(on, state);
     const downloaded = fill ? 0 : await downloadFiles(on);
     await clearOld(on);
     await live.ask(on, state);
     const hasFiles = downloaded > 0 || taken.hasFiles;
-    if (applied.items.length > 0) options.onChange?.(applied.items);
+    if (applied.items.length > 0) options.onChange?.(applied.items, applied.replaced);
     // Told apart, so that whatever shows a picture looks again.
-    if (hasFiles) options.onChange?.([]);
+    if (hasFiles) options.onChange?.([], []);
 
     state = (await readState(database)) as State;
     state.folder.isFirstRound = false;
@@ -408,7 +435,7 @@ export function createSync(options: SyncOptions): Sync {
       (isAsked || isUrgent || waited >= SAVE_WITHIN || (await mustSaveNow(on, state)));
     const isTidying = !isBackingOff && (await canTidy(on, state, limits));
     // Nothing is written where a removed device can read it.
-    if (isArrival && (isDue || isTidying)) await checkMoved(on);
+    if (isArrival && (isDue || isTidying)) await checkMoved(on, state.deviceId);
     if (isTidying) ownTag = await tidy(on, state);
     else if (isDue) ownTag = await save(on, state, limits);
     else if (isNews) schedule(SAVE_WITHIN - waited);
@@ -419,10 +446,14 @@ export function createSync(options: SyncOptions): Sync {
     const isWaiting = isNews && !isDue && state.folder.dirtySince !== null;
     const open = (await questions(on)).filter((one) => one.canAnswer).length;
     const relay = live.state();
+    const [unallowed] = await database.query(
+      "SELECT count(*) AS n FROM knapsync_devices WHERE isAllowed = 0 AND isRemoved = 0",
+    );
     const base = {
       isWaiting,
       savedAt: state.folder.savedAt,
       questions: open,
+      ...(Number(unallowed?.n) > 0 && { unallowed: Number(unallowed?.n) }),
       ...(relay &&
         relay !== "connecting" &&
         ({
@@ -474,7 +505,8 @@ export function createSync(options: SyncOptions): Sync {
         return report({ ...base, state: "paused", reason: "newer", message });
       }
       if (error instanceof MovedError) {
-        return report({ ...base, state: "paused", reason: "moved", message });
+        const reason = error.isRemoved ? "removed" : "moved";
+        return report({ ...base, state: "paused", reason, message });
       }
       const reason = error instanceof StorageError ? error.code : "other";
       if (reason === "denied") return report({ ...base, state: "paused", reason, message });
@@ -534,6 +566,10 @@ export function createSync(options: SyncOptions): Sync {
     async resume() {
       if (await isInstalled(database)) await install(database, options.kinds);
     },
+    async isFirstRound() {
+      if (!(await isInstalled(database))) return false;
+      return (await readState(database))?.folder.isFirstRound ?? false;
+    },
     connect(storage, keys) {
       disconnect();
       connected = { ...context, storage, keys };
@@ -551,6 +587,11 @@ export function createSync(options: SyncOptions): Sync {
         tags.clear();
       });
       return round({ save: true });
+    },
+    listen(isOn) {
+      if (isListening === isOn) return;
+      isListening = isOn;
+      if (connected) schedule(0);
     },
     async settled() {
       await running.catch(() => {});
@@ -599,13 +640,26 @@ export function createSync(options: SyncOptions): Sync {
       const on = connected;
       if (!on) throw new Error("Sync isn't connected");
       await exclusive(async () => {
-        await database.batch([
-          { sql: "UPDATE knapsync_devices SET isRemoved = 1 WHERE id = ?", params: [deviceId] },
-        ]);
+        if (deviceId !== null) {
+          await database.batch([
+            { sql: "UPDATE knapsync_devices SET isRemoved = 1 WHERE id = ?", params: [deviceId] },
+          ]);
+        }
         const space = await on.keys.space();
-        for (const { path } of await on.storage.list(`${space}/`)) await on.storage.delete(path);
+        const files = await on.storage.list(`${space}/`);
+        let done = 0;
+        on.progress?.({ step: "removing", done, total: files.length });
+        // A few at a time, because each one is a trip to the storage.
+        for (let i = 0; i < files.length; i += DELETE_AT_ONCE) {
+          await Promise.all(
+            files.slice(i, i + DELETE_AT_ONCE).map((f) => on.storage.delete(f.path)),
+          );
+          done = Math.min(files.length, i + DELETE_AT_ONCE);
+          on.progress?.({ step: "removing", done, total: files.length });
+        }
         const { moved } = paths(space);
-        await on.storage.write(moved, await on.keys.seal(moved, new TextEncoder().encode("{}")));
+        const marker = JSON.stringify({ removed: deviceId === null ? [] : [deviceId] });
+        await on.storage.write(moved, await on.keys.seal(moved, new TextEncoder().encode(marker)));
       });
       disconnect();
     },

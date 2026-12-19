@@ -1,15 +1,19 @@
 import { describe, expect, it } from "vitest";
-import { type Choice, keysFromCode, newCode } from "../src/index.js";
+import { type Choice, keysFromCode, newCode, type SyncOptions } from "../src/index.js";
 import { pretendStorage } from "../src/testing.js";
 import { type NotesDevice, notesDevice } from "./device.js";
 
 async function devices(...names: string[]) {
+  return devicesWith({}, ...names);
+}
+
+async function devicesWith(options: Record<string, Partial<SyncOptions>>, ...names: string[]) {
   const storage = pretendStorage();
   const code = await newCode();
   const clock = { time: 1_000_000 };
   const all: NotesDevice[] = [];
   for (const name of names) {
-    const device = await notesDevice(name, storage, code, clock);
+    const device = await notesDevice(name, storage, code, clock, options[name]);
     await device.sync.round();
     all.push(device);
     for (const other of all.slice(0, -1)) {
@@ -28,8 +32,8 @@ async function catchUp(...all: NotesDevice[]) {
 }
 
 /** Two devices that hold the same note and have each changed its page. */
-async function conflict() {
-  const found = await devices("phone", "laptop");
+async function conflict(options: Record<string, Partial<SyncOptions>> = {}) {
+  const found = await devicesWith(options, "phone", "laptop");
   const [phone, laptop] = found.all as [NotesDevice, NotesDevice];
   await phone.run("INSERT INTO notes VALUES ('n', NULL, 'Note', NULL, NULL, 1)");
   await phone.run("INSERT INTO pages VALUES ('p', 'n', NULL, 'Start', 0, 1)");
@@ -66,18 +70,34 @@ describe("a conflict", () => {
     });
   });
 
-  it("answered with this device's version, asks the other to replace its own", async () => {
+  it("answered with this device's version, replaces the other's without asking", async () => {
     const { phone, laptop } = await conflict();
     await reply(phone, "mine");
     await catchUp(phone, laptop);
-    expect(await texts(laptop)).toEqual(["From the laptop"]);
-    expect(await laptop.sync.questions()).toMatchObject([{ canAccept: true, canAnswer: true }]);
-
-    await reply(laptop, "accept");
-    await catchUp(phone, laptop);
     expect(await texts(laptop)).toEqual(["From the phone"]);
     expect(await laptop.content()).toBe(await phone.content());
+    expect(await laptop.sync.questions()).toEqual([]);
     expect(await phone.sync.questions()).toEqual([]);
+  });
+
+  it("tells the device whose change was replaced, and only that one", async () => {
+    const replaced: Record<string, string[]> = { phone: [], laptop: [] };
+    const hear = (name: string) => ({
+      onChange: (_: string[], r: string[]) => replaced[name]?.push(...r),
+    });
+    const { phone, laptop } = await conflict({ phone: hear("phone"), laptop: hear("laptop") });
+    await reply(phone, "mine");
+    await catchUp(phone, laptop);
+    expect(replaced).toEqual({ phone: [], laptop: ["note:n"] });
+  });
+
+  it("still asks when this device was edited after the question", async () => {
+    const { phone, laptop } = await conflict();
+    await reply(phone, "mine");
+    await laptop.run("UPDATE pages SET text = 'Typed since' WHERE id = 'p'");
+    await catchUp(phone, laptop);
+    expect(await texts(laptop)).toEqual(["Typed since"]);
+    expect(await laptop.sync.questions()).toMatchObject([{ canAnswer: true }]);
   });
 
   it("ignores an answer to a question that has changed since it was shown", async () => {
@@ -94,8 +114,6 @@ describe("a conflict", () => {
   it("answered with both, keeps the other text beside this one", async () => {
     const { phone, laptop } = await conflict();
     await reply(phone, "both");
-    await catchUp(phone, laptop);
-    await reply(laptop, "accept");
     await catchUp(phone, laptop);
     expect(await texts(phone)).toEqual(["From the laptop", "From the phone"]);
     expect(await laptop.content()).toBe(await phone.content());
@@ -172,6 +190,18 @@ describe("old values", () => {
 });
 
 describe("removing a device", () => {
+  it("moves everyone on without removing anyone, when no device is named", async () => {
+    const { storage, all } = await devices("phone", "laptop");
+    const [phone, laptop] = all as [NotesDevice, NotesDevice];
+    await catchUp(phone, laptop);
+    await phone.sync.removeDevice(null);
+    const next = await newCode();
+    phone.sync.connect(storage, await keysFromCode(next));
+    await phone.sync.round();
+    expect(await laptop.sync.round()).toMatchObject({ state: "paused", reason: "moved" });
+    expect((await phone.sync.devices()).every((d) => !d.isRemoved)).toBe(true);
+  });
+
   it("moves the others to a new code, and shuts the removed one out", async () => {
     const { storage, all, clock } = await devices("phone", "laptop", "lost");
     const [phone, laptop, lost] = all as [NotesDevice, NotesDevice, NotesDevice];
@@ -187,7 +217,7 @@ describe("removing a device", () => {
     const abandoned = () => [...storage.files.keys()].filter((path) => !path.startsWith(space));
     const old = abandoned();
     expect(await laptop.sync.round()).toMatchObject({ state: "paused", reason: "moved" });
-    expect(await lost.sync.round()).toMatchObject({ state: "paused", reason: "moved" });
+    expect(await lost.sync.round()).toMatchObject({ state: "paused", reason: "removed" });
     // Nothing more is written where the removed device can read it.
     expect(abandoned()).toEqual(old);
     laptop.sync.connect(storage, await keysFromCode(next));
@@ -228,7 +258,9 @@ describe("an emptied storage", () => {
 describe("three devices at random", () => {
   const RUNS = Number(process.env.KNAPSYNC_RUNS ?? 12);
 
-  for (let seed = 1; seed <= RUNS; seed++) {
+  // Seed 85 once put a change below one that comes before it in the order.
+  const SEEDS = [...Array.from({ length: RUNS }, (_, i) => i + 1), ...(RUNS < 85 ? [85] : [])];
+  for (const seed of SEEDS) {
     it(`end up the same, and so does a device that joins later (seed ${seed})`, async () => {
       let state = seed * 7919;
       const random = () => {

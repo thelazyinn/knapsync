@@ -460,3 +460,47 @@ describe("the pretend storage", () => {
     });
   }
 });
+
+describe("what a round is doing", () => {
+  it("is told while it saves, and while a device is removed", async () => {
+    const steps: string[] = [];
+    const storage = pretendStorage();
+    const code = await newCode();
+    const phone = await notesDevice(
+      "phone",
+      storage,
+      code,
+      { time: 1_000_000 },
+      {
+        onStatus: ({ activity }) => {
+          if (activity) steps.push(`${activity.step}${activity.total ? `:${activity.total}` : ""}`);
+        },
+      },
+    );
+    await phone.run("INSERT INTO folders VALUES ('f', 'Notes', 1)");
+    await phone.sync.round({ save: true });
+    expect(steps).toContain("storage");
+    expect(steps).toContain("saving");
+
+    steps.length = 0;
+    const laptop = await notesDevice("laptop", storage, code);
+    await laptop.sync.round();
+    const [asked] = await phone.sync.devices();
+    await phone.sync.removeDevice(asked?.id ?? "device-laptop");
+    expect(steps.find((step) => step.startsWith("removing:"))).toBeDefined();
+  });
+});
+
+describe("a device that joins", () => {
+  it("shows in the status until it is allowed, so a screen looks again", async () => {
+    const storage = pretendStorage();
+    const code = await newCode();
+    const phone = await notesDevice("phone", storage, code);
+    await phone.sync.round();
+    const laptop = await notesDevice("laptop", storage, code);
+    await laptop.sync.round();
+    expect((await phone.sync.round()).unallowed).toBe(1);
+    const [asked] = await phone.sync.devices();
+    expect((await phone.sync.allow(asked?.id ?? "")).unallowed).toBeUndefined();
+  });
+});

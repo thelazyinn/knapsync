@@ -54,7 +54,13 @@ Both take the `fetch` to use, so your app decides where passwords live: `signedF
 
 A code made with `newCode("relay.example.com")` carries a relay's address, and every device that types the code uses it. While another device is in the room, changes pass through the relay as well as the storage, and a new device is filled from one that is already set up. `status()` says how that is going, and `fillFromStorage()` stops waiting for the other device. Without a relay, or with it down, everything goes through storage.
 
+`listen(true)` joins the room even when no other device is known, for a screen where a new device is expected, and `listen(false)` leaves it again.
+
 The relay itself is in [`relay/`](relay/), ready to put on your own Cloudflare account.
+
+### Keeping the code in storage
+
+`wrapCode(code, passphrase)` locks a code with a passphrase (PBKDF2 and AES-GCM) into bytes an app can leave in the storage, and `unwrapCode(bytes, passphrase)` opens them, or throws `PassphraseError`. A new device then needs only the storage sign-in and the passphrase.
 
 ## What it won't do
 

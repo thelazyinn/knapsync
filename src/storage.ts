@@ -38,7 +38,8 @@ export class StorageError extends Error {
 
 /** The devices have moved to another code, which has to be typed in here. */
 export class MovedError extends Error {
-  constructor() {
+  /** This device is one that was removed, so typing the code in again is not for it. */
+  constructor(readonly isRemoved = false) {
     super("Sync has moved to another code");
     this.name = "MovedError";
   }

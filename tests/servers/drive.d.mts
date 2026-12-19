@@ -16,6 +16,7 @@ export type DriveTestServer = TestServer & {
   driveFaults: DriveFaults;
   addDuplicate(name: string, bytes: Uint8Array, modifiedTime?: string): string;
   countByName(name: string): number;
+  callsTo(part: string): number;
 };
 
 export function driveServer(options?: {

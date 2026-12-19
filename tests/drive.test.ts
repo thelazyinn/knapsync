@@ -161,6 +161,48 @@ describe("Google Drive storage", () => {
     expect(server.units).toBeLessThan(800);
   });
 
+  it("lists the whole folder once, then asks only what changed", async () => {
+    const server = await driveServer({ pageSize: 3 });
+    servers.push(server);
+    const mine = connect(server);
+    const yours = connect(server);
+    for (let i = 0; i < 7; i++) await yours.write(`many/file-${i}`, new Uint8Array([i]));
+    expect((await mine.list("many/")).length).toBe(7);
+
+    await yours.write("many/file-7", new Uint8Array([7]));
+    await yours.write("many/file-0", new Uint8Array([9]));
+    await yours.delete("many/file-1");
+    server.requests.length = 0;
+    const seen = await mine.list("many/");
+    expect(seen.map((e) => e.path).sort()).toEqual(
+      ["0", "2", "3", "4", "5", "6", "7"].map((n) => `many/file-${n}`),
+    );
+    const again = await mine.read("many/file-0");
+    expect(again && again !== "same" && [...again.bytes]).toEqual([9]);
+    expect(server.callsTo("%27appDataFolder%27%20in%20parents")).toBe(0);
+    expect(server.callsTo("/changes?")).toBe(1);
+  });
+
+  it("reads a changed file in one call and a new file without looking it up first", async () => {
+    const server = await driveServer();
+    servers.push(server);
+    const mine = connect(server);
+    const yours = connect(server);
+    const first = await yours.write("a/x", new Uint8Array([1]));
+    await mine.list("a/");
+    await yours.write("a/x", new Uint8Array([2]));
+    await mine.list("a/");
+
+    server.requests.length = 0;
+    const got = await mine.read("a/x", first.tag);
+    expect(got && got !== "same" && [...got.bytes]).toEqual([2]);
+    expect(server.requests.length).toBe(1);
+
+    server.requests.length = 0;
+    await mine.write("a/new", new Uint8Array([3]));
+    expect(server.requests.map((r) => r.method)).toEqual(["POST"]);
+  });
+
   it("handles server offline and silent timeouts", async () => {
     const server = await driveServer();
     servers.push(server);

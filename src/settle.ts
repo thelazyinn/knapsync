@@ -15,8 +15,6 @@ export type Head = {
   /** Changes the version leaves out, because the user chose the other side. */
   dropped: string[];
   deleted: boolean;
-  /** For each device that has to be asked: the change that asked. */
-  asks: Record<string, ChangeRef>;
 };
 
 /** A row and the change that wrote it last. A null value means the row was removed. */
@@ -86,7 +84,7 @@ const ANSWER_ONLY = "";
 
 export function newItem(): Item {
   return {
-    head: { version: {}, dropped: [], deleted: false, asks: {} },
+    head: { version: {}, dropped: [], deleted: false },
     rows: new Map(),
     unsaved: new Map(),
     applied: [],
@@ -260,15 +258,6 @@ export function answer(device: Device, item: Item, choice: Choice, keepBoth?: Ke
   const onlyMine = onlyIn(mine, theirs);
   const onlyTheirs = onlyIn(theirs, mine);
   const version = mergeVersions(mine.version, theirs.version);
-  const asks = { ...mine.asks, ...theirs.asks };
-  // Whoever wrote a change that is dropped or merged has to be asked too.
-  const ask = (changes: ChangeRef[]) => {
-    for (const { deviceId } of changes) {
-      if (deviceId !== device.id) {
-        asks[deviceId] = { deviceId: device.id, number: device.lastChange + 1 };
-      }
-    }
-  };
   let repeat: Set<string>;
 
   if (choice === "both") {
@@ -285,8 +274,7 @@ export function answer(device: Device, item: Item, choice: Choice, keepBoth?: Ke
     for (const id of [...mine.dropped, ...theirs.dropped]) {
       if (!kept.has(id)) dropped.add(id);
     }
-    ask([...onlyMine, ...onlyTheirs]);
-    switchTo(device, item, { version, dropped: [...dropped], deleted: false, asks }, true);
+    switchTo(device, item, { version, dropped: [...dropped], deleted: false }, true);
     for (const key of clashes) {
       const ourValue = myRows.get(key)?.value ?? null;
       const theirValue = theirRows.get(key)?.value ?? null;
@@ -301,8 +289,7 @@ export function answer(device: Device, item: Item, choice: Choice, keepBoth?: Ke
     const [win, lose, lost] =
       choice === "mine" ? [mine, theirs, onlyTheirs] : [theirs, mine, onlyMine];
     const dropped = droppedBy(win, lose, lost);
-    ask(lost);
-    switchTo(device, item, { version, dropped, deleted: false, asks }, true);
+    switchTo(device, item, { version, dropped, deleted: false }, true);
     // Older copies of the dropped changes may be tidied away, so send the rows again.
     repeat = keysOf(lost);
   }
@@ -336,7 +323,8 @@ function agree(device: Device, item: Item, theirs: Head): Update | null {
 /** The only function that applies changes or takes them back. */
 function switchTo(device: Device, item: Item, target: Head, isAnswer: boolean): void {
   const losesOwn = item.applied.some(
-    (undo) => undo.deviceId === device.id && !includes(target, undo),
+    (undo) =>
+      undo.deviceId === device.id && !includes(target, undo) && !covers(target.version, undo),
   );
   if (losesOwn && !isAnswer) {
     throw new Error("A change made on this device would be taken back without asking.");
@@ -367,12 +355,10 @@ function switchTo(device: Device, item: Item, target: Head, isAnswer: boolean): 
   const ordered = [...again.values()].sort(
     (a, b) => a.order - b.order || (a.deviceId < b.deviceId ? -1 : 1),
   );
-  for (const { deviceId, number, order, at, rows } of ordered) {
-    item.aside.delete(changeId({ deviceId, number }));
-    for (const { key, value } of rows) {
-      item.applied.push({ deviceId, number, order, at, key, before: item.rows.get(key) });
-      item.rows.set(key, { value, deviceId, number });
-    }
+  for (const change of ordered) {
+    item.aside.delete(changeId(change));
+    // Below any change that is already applied and comes later in the order.
+    for (const row of change.rows) applyLate(item, change, row);
   }
   item.head = copyHead(target);
 }
@@ -402,17 +388,22 @@ export function preview(device: Device, item: Item, target: Head): Item {
   return copy;
 }
 
-/** True when following `head` would take back, or merge into, this device's work without a yes. */
+/**
+ * True when following `head` would take back a change of this device that its author never saw.
+ * One the author saw and chose against is replaced without a question.
+ */
 function mustAsk(device: Device, item: Item, head: Head): boolean {
-  const asked = head.asks[device.id];
-  if (asked && !covers(item.head.version, asked)) return true;
   return knownChanges(item).some(
-    (c) => c.deviceId === device.id && includes(item.head, c) && !includes(head, c),
+    (c) =>
+      c.deviceId === device.id &&
+      includes(item.head, c) &&
+      !includes(head, c) &&
+      !covers(head.version, c),
   );
 }
 
 function erase(item: Item, version: Version): void {
-  item.head = { version, dropped: [], deleted: true, asks: item.head.asks };
+  item.head = { version, dropped: [], deleted: true };
   item.rows.clear();
   item.unsaved.clear();
   item.applied = [];
@@ -495,7 +486,6 @@ function copyHead(head: Head): Head {
     version: { ...head.version },
     dropped: [...head.dropped],
     deleted: head.deleted,
-    asks: { ...head.asks },
   };
 }
 

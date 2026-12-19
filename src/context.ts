@@ -10,7 +10,17 @@ export type Files = {
   get(fingerprint: string): Promise<Blob | undefined>;
 };
 
+/** What a round is busy with, for a screen that shows it. */
+export type Activity = {
+  step: "storage" | "uploading" | "saving" | "downloading" | "applying" | "removing";
+  /** Counted steps: pictures, items, files. */
+  done?: number;
+  total?: number;
+};
+
 export type Context = {
+  /** Called as a round moves from one step to the next. */
+  progress?(activity: Activity): void;
   database: Database;
   files: Files;
   schema: Schema;

@@ -197,9 +197,10 @@ async function applyItem(
   kind: SyncKind,
   held: Held[],
   removed: Set<string>,
-): Promise<boolean> {
+): Promise<{ isWritten: boolean; isReplaced: boolean }> {
   const now = context.now();
   const statements: SqlStatement[] = [];
+  let isReplaced = false;
   const files = await fileStatements(
     context,
     held.flatMap((h) => h.entry.files ?? []),
@@ -215,7 +216,9 @@ async function applyItem(
     }
     loaded.positions = mergePositions(loaded.positions, positions);
     const device = deviceOf(state);
+    const before = ownState(device.id, loaded.item);
     const updates = settle(device, loaded.item);
+    isReplaced = isReplacedBy(before, ownState(device.id, loaded.item));
     updates.push(...chooseRemoval(kind, device, loaded.item));
     const repaired = repair(device, loaded.item);
     if (repaired) updates.push(repaired);
@@ -259,12 +262,28 @@ async function applyItem(
     },
   );
   await context.database.batch(statements);
-  return app.length > 0;
+  return { isWritten: app.length > 0, isReplaced };
+}
+
+/** This device's changes that are applied to the item, and what the item shows. */
+function ownState(deviceId: string, item: Item): { own: Set<number>; shown: string } {
+  const own = new Set(
+    item.applied.filter((undo) => undo.deviceId === deviceId).map((undo) => undo.number),
+  );
+  const rows = [...item.rows].flatMap(([key, { value }]) => (value === null ? [] : [[key, value]]));
+  return { own, shown: JSON.stringify(rows.sort()) };
+}
+
+/** True when a change made here was taken back and the item shows something else now. */
+function isReplacedBy(before: ReturnType<typeof ownState>, after: ReturnType<typeof ownState>) {
+  return [...before.own].some((n) => !after.own.has(n)) && before.shown !== after.shown;
 }
 
 export type Applied = {
   /** Items whose rows changed here. */
   items: string[];
+  /** Items where another device's choice replaced a change made here, without asking. */
+  replaced: string[];
   /** The first item that couldn't be written. The others were still applied. */
   error?: unknown;
 };
@@ -273,7 +292,7 @@ export async function applyHeld(context: Connected, state: State): Promise<Appli
   const rows = await context.database.query(
     "SELECT id, deviceId, item, entryJson FROM knapsync_held ORDER BY id",
   );
-  const result: Applied = { items: [] };
+  const result: Applied = { items: [], replaced: [] };
   if (rows.length === 0) return result;
   const known = await context.database.query(
     `SELECT id, max(number) AS number FROM (
@@ -301,7 +320,10 @@ export async function applyHeld(context: Connected, state: State): Promise<Appli
   // Everything read and not yet applied, ready or not.
   const waiting = new Set(rows.map((row) => String(row.item)));
   const later: Pointer[] = [];
+  let done = 0;
   for (const name of order) {
+    context.progress?.({ step: "applying", done, total: order.length });
+    done += 1;
     const kind = context.schema.kindOf(name);
     const held = items.get(name) as Held[];
     // What comes from a newer app waits here until this one is updated.
@@ -318,7 +340,9 @@ export async function applyHeld(context: Connected, state: State): Promise<Appli
     const { seq } = state.folder;
     const { lastChange } = state;
     try {
-      if (await applyItem(context, state, name, kind, held, removed)) {
+      const done = await applyItem(context, state, name, kind, held, removed);
+      if (done.isReplaced) result.replaced.push(name);
+      if (done.isWritten) {
         result.items.push(name);
         waiting.delete(name);
         later.push(...points);

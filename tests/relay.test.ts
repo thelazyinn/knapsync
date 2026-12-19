@@ -471,6 +471,40 @@ describe("a first sync through a relay", () => {
   });
 });
 
+describe("listening for a new device", () => {
+  it("hears a new device at once, without waiting for the next look at storage", async () => {
+    const here = await world();
+    const phone = await here.add("phone");
+    await phone.sync.round({ save: true });
+    expect(phone.sync.status().relay).toBeUndefined();
+
+    phone.sync.listen(true);
+    await here.settle();
+    expect(phone.sync.status().relay).toBe("connected");
+
+    const before = here.clock.time;
+    const laptop = await here.add("laptop");
+    await laptop.sync.round({ save: true });
+    await here.settle();
+
+    expect(await phone.sync.devices()).toMatchObject([{ id: "device-laptop", isAllowed: false }]);
+    expect(here.clock.time).toBe(before);
+  });
+
+  it("leaves the room when it is told to stop and nobody else is there", async () => {
+    const here = await world();
+    const phone = await here.add("phone");
+    await phone.sync.round({ save: true });
+    phone.sync.listen(true);
+    await here.settle();
+    expect(phone.sync.status().relay).toBe("connected");
+
+    phone.sync.listen(false);
+    await here.settle();
+    expect(phone.sync.status().relay).toBeUndefined();
+  });
+});
+
 describe("leaving a relay room", () => {
   it("happens when sync is turned off while a round is under way", async () => {
     const { phone, relay, settle } = await pair();

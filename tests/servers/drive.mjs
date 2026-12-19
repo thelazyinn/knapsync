@@ -5,6 +5,7 @@ import { serve } from "./serve.mjs";
 /** Quota unit weights from `.lazyinn-dev/features/sync.md` section 10. */
 export const DRIVE_UNITS = {
   list: 100,
+  changes: 5,
   check: 5,
   download: 200,
   save: 50,
@@ -66,6 +67,8 @@ export async function driveServer(options = {}) {
   let tick = 1_700_000_000_000;
   let units = 0;
   const extraFaults = {};
+  /** Every change in order; the page token of the feed is how many have happened. */
+  const changeLog = [];
 
   const stamp = () => {
     tick += 1000;
@@ -82,6 +85,7 @@ export async function driveServer(options = {}) {
       modifiedTime,
     };
     byId.set(id, entry);
+    changeLog.push({ fileId: id, file: entry });
     return entry;
   };
   const publicMeta = (entry) => ({
@@ -92,6 +96,10 @@ export async function driveServer(options = {}) {
     md5Checksum: entry.md5Checksum,
     modifiedTime: entry.modifiedTime,
   });
+  const publicChange = (change) =>
+    change.file
+      ? { fileId: change.fileId, removed: false, file: publicMeta(change.file) }
+      : { fileId: change.fileId, removed: true };
   const happens = (rate = 0) => rate > 0 && random() < rate;
 
   const base = await serve(
@@ -131,8 +139,7 @@ export async function driveServer(options = {}) {
         const nameMatch = /name = '((?:\\.|[^'\\])*)'/.exec(q);
         const exactName = nameMatch ? unescapeQuery(nameMatch[1]) : undefined;
         const all = [...byId.values()].filter((entry) => {
-          if (exactName !== undefined && entry.name !== exactName) return false;
-          return store.isListed();
+          return exactName === undefined || entry.name === exactName;
         });
         all.sort((a, b) => a.id.localeCompare(b.id));
         const limit = Math.min(
@@ -146,6 +153,33 @@ export async function driveServer(options = {}) {
           files: page.map(publicMeta),
           ...(nextPageToken && { nextPageToken }),
         });
+      }
+
+      if (request.method === "GET" && pathname === "/drive/v3/changes/startPageToken") {
+        units += DRIVE_UNITS.changes;
+        return json(200, { startPageToken: String(changeLog.length) });
+      }
+
+      if (request.method === "GET" && pathname === "/drive/v3/changes") {
+        units += DRIVE_UNITS.changes;
+        const from = Number(searchParams.get("pageToken"));
+        if (!Number.isInteger(from) || from < 0 || from > changeLog.length) {
+          return driveError(400, "badRequest", "Invalid page token");
+        }
+        const limit = Math.min(
+          pageSize,
+          Number(searchParams.get("pageSize") ?? pageSize) || pageSize,
+        );
+        // A stale feed shows nothing new yet; the token doesn't move.
+        const behind = happens(store.faults.old);
+        const page = behind ? [] : changeLog.slice(from, from + limit).map(publicChange);
+        const next = behind ? from : from + page.length;
+        return json(
+          200,
+          next < changeLog.length && !behind
+            ? { changes: page, nextPageToken: String(next) }
+            : { changes: page, newStartPageToken: String(next) },
+        );
       }
 
       // Single file metadata or media download
@@ -170,6 +204,7 @@ export async function driveServer(options = {}) {
         if (request.method === "DELETE") {
           units += DRIVE_UNITS.delete;
           if (!byId.delete(id)) return driveError(404, "notFound", "File not found");
+          changeLog.push({ fileId: id });
           return { status: 204, headers: {} };
         }
       }
@@ -197,6 +232,7 @@ export async function driveServer(options = {}) {
         entry.md5Checksum = md5(body);
         entry.version = String(Number(entry.version) + 1);
         entry.modifiedTime = stamp();
+        changeLog.push({ fileId: id, file: entry });
         return json(200, publicMeta(entry));
       }
 
@@ -211,6 +247,7 @@ export async function driveServer(options = {}) {
   };
   base.driveFaults = extraFaults;
   base.addDuplicate = (name, bytes, modifiedTime) => makeEntry(name, bytes, modifiedTime).id;
+  base.callsTo = (part) => base.requests.filter((r) => r.url.includes(part)).length;
   base.countByName = (name) => [...byId.values()].filter((e) => e.name === name).length;
   base.apiUrl = `${base.url}/drive/v3`;
   base.uploadUrl = `${base.url}/upload/drive/v3`;

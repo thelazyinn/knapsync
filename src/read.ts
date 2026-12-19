@@ -32,9 +32,11 @@ export async function open<T>(
 }
 
 /** Throws when the devices of this space have moved to another code. */
-export async function checkMoved(context: Connected): Promise<void> {
+export async function checkMoved(context: Connected, deviceId: string): Promise<void> {
   const { moved } = paths(await context.keys.space());
-  if ((await open(context, moved)) !== null) throw new MovedError();
+  const found = await open<{ removed?: string[] }>(context, moved);
+  if (found === null || found === "same") return;
+  throw new MovedError(found.value.removed?.includes(deviceId) ?? false);
 }
 
 /** The entries after `from` that can be had now, in order and without gaps. */
@@ -187,7 +189,8 @@ export async function readOthers(
   const space = await keys.space();
   const folder = paths(space).devices;
   const listed = await storage.list(folder);
-  if (listed.some((entry) => entry.path === paths(space).moved)) await checkMoved(context);
+  if (listed.some((entry) => entry.path === paths(space).moved))
+    await checkMoved(context, state.deviceId);
   const ids = listed
     .map((entry) => entry.path.slice(folder.length).split("/"))
     .filter((parts) => parts.length === 2 && parts[1] === "recent")

@@ -108,6 +108,7 @@ export async function save(
   limits: Limits = LIMITS,
 ): Promise<string | undefined> {
   await uploadFiles(context);
+  context.progress?.({ step: "saving" });
   const news = await newsOf(context, state);
   const space = await context.keys.space();
   const folder: Folder = { ...state.folder, logs: [...state.folder.logs] };
@@ -294,6 +295,7 @@ export async function tidy(context: Connected, state: State): Promise<string | u
   const { storage } = context;
   for (const path of state.folder.garbage) await storage.delete(path);
   await uploadFiles(context);
+  context.progress?.({ step: "saving" });
   const news = await newsOf(context, state);
   const folder: Folder = { ...state.folder, garbage: [] };
   const n = folder.nextFile++;

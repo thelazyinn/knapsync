@@ -8,13 +8,17 @@ export const partsOf = (size: number) => Math.max(1, Math.ceil(size / FILE_PART)
  * Stores every file storage doesn't have yet. It runs before the changes that use them are
  * written, so a reader never meets a change whose file is still to come.
  */
-export async function uploadFiles({ database, files, storage, keys }: Connected): Promise<void> {
+export async function uploadFiles(context: Connected): Promise<void> {
+  const { database, files, storage, keys } = context;
   const waiting = await database.query(
     "SELECT hash FROM knapsync_files WHERE isUploaded = 0 AND isWanted = 0",
   );
   if (waiting.length === 0) return;
   const space = await keys.space();
+  let done = 0;
   for (const row of waiting) {
+    context.progress?.({ step: "uploading", done, total: waiting.length });
+    done += 1;
     const hash = String(row.hash);
     const blob = await files.get(hash);
     // Not here: whoever has it stores it.
@@ -76,6 +80,7 @@ export async function downloadFiles(context: Connected): Promise<number> {
   );
   let count = 0;
   for (const row of wanted) {
+    context.progress?.({ step: "downloading", done: count, total: wanted.length });
     const hash = String(row.hash);
     const size = Number(row.byteSize);
     if (size < 0 || !(await fetchFile(context, hash, size))) continue;
