@@ -646,7 +646,17 @@ export function createSync(options: SyncOptions): Sync {
           ]);
         }
         const space = await on.keys.space();
-        const files = await on.storage.list(`${space}/`);
+        const { moved } = paths(space);
+        // The marker goes first, so that a device finding its folder gone doesn't publish
+        // everything again into a space the removed device can read. Earlier removals stay named.
+        const earlier = await open<{ removed?: string[] }>(on, moved);
+        const removed = new Set(earlier && earlier !== "same" ? (earlier.value.removed ?? []) : []);
+        if (deviceId !== null) removed.add(deviceId);
+        const marker = JSON.stringify({ removed: [...removed] });
+        await on.storage.write(moved, await on.keys.seal(moved, new TextEncoder().encode(marker)));
+        const left = () =>
+          on.storage.list(`${space}/`).then((all) => all.filter((f) => f.path !== moved));
+        const files = await left();
         let done = 0;
         on.progress?.({ step: "removing", done, total: files.length });
         // A few at a time, because each one is a trip to the storage.
@@ -657,13 +667,13 @@ export function createSync(options: SyncOptions): Sync {
           done = Math.min(files.length, i + DELETE_AT_ONCE);
           on.progress?.({ step: "removing", done, total: files.length });
         }
-        const { moved } = paths(space);
-        const marker = JSON.stringify({ removed: deviceId === null ? [] : [deviceId] });
-        await on.storage.write(moved, await on.keys.seal(moved, new TextEncoder().encode(marker)));
+        // A storage that answers a refused delete as if the file were gone would leave them readable.
+        if ((await left()).length > 0) throw new Error("Some of the old files couldn't be removed");
       });
       disconnect();
     },
     async leave() {
+      isListening = false;
       disconnect();
       await running.catch(() => {});
       if (await isInstalled(database)) await uninstall(database);

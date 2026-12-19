@@ -8,7 +8,7 @@ Encrypted sync for SQLite apps, through storage your users already have. It asks
 
 - **No server of yours holds user data.** Changes are saved to the user's own storage. WebDAV and S3 work now, Google Drive is planned, and other services can be added.
 - **Encrypted on the device.** The storage service only sees unreadable files.
-- **It asks.** When two devices changed the same thing, the user chooses. Nothing is overwritten silently.
+- **It asks.** When two devices changed the same thing, the user chooses. Once they have chosen, the other devices take that answer and say so.
 - **Fast when devices are open together.** An optional relay passes encrypted changes between them and keeps nothing. You can run your own.
 - **Files too.** Pictures, sounds or anything else.
 

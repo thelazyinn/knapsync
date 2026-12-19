@@ -35,9 +35,10 @@ describe("a code locked with a passphrase", () => {
     const file = JSON.parse(
       new TextDecoder().decode(await wrapCode(await newCode(), "pass phrase", ROUNDS)),
     );
-    file.rounds = 1e12;
+    // Below what the browser allows, so only the cap stands in the way, and it must say so.
+    file.rounds = 50_000_000;
     await expect(
       unwrapCode(new TextEncoder().encode(JSON.stringify(file)), "pass phrase"),
-    ).rejects.toThrow(PassphraseError);
+    ).rejects.toThrow("can't be read");
   });
 });

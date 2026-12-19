@@ -183,6 +183,23 @@ describe("Google Drive storage", () => {
     expect(server.callsTo("/changes?")).toBe(1);
   });
 
+  it("takes in a change feed that is longer than one page", async () => {
+    const server = await driveServer({ pageSize: 3 });
+    servers.push(server);
+    const mine = connect(server);
+    const yours = connect(server);
+    for (let i = 0; i < 4; i++) await yours.write(`many/file-${i}`, new Uint8Array([i]));
+    await mine.list("many/");
+    for (let i = 4; i < 12; i++) await yours.write(`many/file-${i}`, new Uint8Array([i]));
+    await yours.delete("many/file-0");
+    server.requests.length = 0;
+    const seen = await mine.list("many/");
+    expect(seen.map((e) => e.path).sort()).toEqual(
+      Array.from({ length: 11 }, (_, n) => `many/file-${n + 1}`).sort(),
+    );
+    expect(server.callsTo("/changes?")).toBeGreaterThanOrEqual(3);
+  });
+
   it("reads a changed file in one call and a new file without looking it up first", async () => {
     const server = await driveServer();
     servers.push(server);

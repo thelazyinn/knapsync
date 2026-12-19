@@ -190,6 +190,32 @@ describe("old values", () => {
 });
 
 describe("removing a device", () => {
+  it("tells the others before it empties anything, and keeps earlier removals named", async () => {
+    const { storage, all } = await devices("phone", "laptop", "lost", "other");
+    const [phone, laptop, lost, other] = all as [
+      NotesDevice,
+      NotesDevice,
+      NotesDevice,
+      NotesDevice,
+    ];
+    await catchUp(lost, other, phone, laptop);
+    const found = await phone.sync.devices();
+    const first = found.find((d) => d.name === "lost");
+    const second = found.find((d) => d.name === "other");
+    const remove = storage.delete.bind(storage);
+    storage.delete = async () => {
+      throw new Error("The app was closed");
+    };
+    await expect(phone.sync.removeDevice(first?.id ?? "")).rejects.toThrow("The app was closed");
+    storage.delete = remove;
+    // Nothing was deleted yet, but the others already stop.
+    expect(await laptop.sync.round()).toMatchObject({ state: "paused", reason: "moved" });
+    expect(await lost.sync.round()).toMatchObject({ state: "paused", reason: "removed" });
+    await phone.sync.removeDevice(second?.id ?? "");
+    expect(await other.sync.round()).toMatchObject({ state: "paused", reason: "removed" });
+    expect(await lost.sync.round()).toMatchObject({ state: "paused", reason: "removed" });
+  });
+
   it("moves everyone on without removing anyone, when no device is named", async () => {
     const { storage, all } = await devices("phone", "laptop");
     const [phone, laptop] = all as [NotesDevice, NotesDevice];
