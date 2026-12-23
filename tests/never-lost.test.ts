@@ -1,6 +1,6 @@
 /** Sequences that once lost a row or left devices different. */
 import { describe, expect, it } from "vitest";
-import { type Keys, keysFromCode, newCode, StorageError } from "../src/index.js";
+import { newCode, StorageError } from "../src/index.js";
 import { pretendStorage } from "../src/testing.js";
 import { type NotesDevice, notesDevice } from "./device.js";
 import { KINDS } from "./notes-app.js";
@@ -16,9 +16,6 @@ async function devices(names: string[], clocks: { time: number }[] = []) {
     all.push(device);
     for (const other of all.slice(0, -1)) {
       await other.sync.round();
-      for (const found of await other.sync.devices()) {
-        if (!found.isAllowed) await other.sync.allow(found.id);
-      }
     }
     await device.sync.round();
   }
@@ -102,7 +99,6 @@ describe("publishing everything again", () => {
     const laptop = await notesDevice("laptop", found.storage, found.code, found.clock);
     await laptop.sync.round();
     await phone.sync.round();
-    await phone.sync.allow("device-laptop");
     await catchUp(phone, laptop);
     expect(await rows(laptop, "SELECT id FROM notes")).toEqual([{ id: "t" }]);
   });
@@ -119,9 +115,6 @@ describe("publishing everything again", () => {
     await lost.sync.round({ save: true });
     await phone.sync.round({ save: true });
     await phone.sync.removeDevice("device-lost");
-    const keys: Keys = await keysFromCode(await newCode());
-    phone.sync.connect(found.storage, keys);
-    laptop.sync.connect(found.storage, keys);
     await catchUp(phone, laptop);
     const [asked] = await phone.sync.questions();
     await phone.sync.answer(asked?.item ?? "", "theirs", asked?.revision ?? "");
@@ -145,7 +138,6 @@ describe("a column this app doesn't know yet", () => {
     }));
     const old = await notesDevice("old", storage, code, clock, { kinds: older });
     await catchUp(old, phone);
-    await phone.sync.allow("device-old");
     await phone.run("INSERT INTO folders VALUES ('f', 'Folder', 7)");
     await catchUp(phone, old);
     expect(await rows(old, "SELECT id FROM folders")).toEqual([]);

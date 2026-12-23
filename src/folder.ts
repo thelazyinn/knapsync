@@ -1,6 +1,6 @@
 /** Writes this device's folder: `recent`, the numbered files and, when tidying, `base`. */
 import { type Connected, type Folder, type State, saveState } from "./context.js";
-import { uploadFiles } from "./files.js";
+import { MISSED } from "./files.js";
 import {
   type BaseFile,
   type Entry,
@@ -24,6 +24,13 @@ async function put({ storage, keys }: Connected, path: string, value: unknown) {
   return storage.write(path, await keys.seal(path, json(value)));
 }
 
+/** Says that this device has stopped syncing, beside everything it has written. */
+export async function sayLeft(context: Connected, state: State): Promise<void> {
+  const recent = await currentRecent(context, state, await newsOf(context, state));
+  const path = paths(await context.keys.space()).recent(state.deviceId);
+  await put(context, path, { ...recent, hasLeft: true } satisfies Recent);
+}
+
 export type Limits = { recent: number; log: number; tidyAt: number };
 
 export const LIMITS: Limits = { recent: RECENT_LIMIT, log: LOG_LIMIT, tidyAt: TIDY_AT };
@@ -33,15 +40,11 @@ export type News = Pick<Recent, "seen" | "allowed" | "removed" | "wanted" | "ope
 
 export async function newsOf(context: Connected, state: State): Promise<News> {
   const devices = await context.database.query(
-    "SELECT id, isAllowed, isRemoved, readChange FROM knapsync_devices ORDER BY id",
+    "SELECT id, isRemoved, readChange FROM knapsync_devices ORDER BY id",
   );
-  // While another device is filling this one, what hasn't come yet isn't missing from storage.
-  const wanted = state.folder.fill
-    ? state.folder.fill.skipped.map((hash) => ({ hash }))
-    : await context.database.query(
-        "SELECT hash FROM knapsync_files WHERE isWanted = 1 ORDER BY hash",
-      );
-  const active = devices.filter((d) => d.isAllowed && !d.isRemoved);
+  // Only what storage really didn't have, so that nobody stores again what is still on its way.
+  const missed = [...context.misses].filter(([, { tries }]) => tries >= MISSED);
+  const active = devices.filter((d) => !d.isRemoved);
   // What was read but couldn't be applied yet doesn't count as seen.
   const held = new Set(
     (await context.database.query("SELECT DISTINCT deviceId FROM knapsync_held")).map((row) =>
@@ -56,17 +59,24 @@ export async function newsOf(context: Connected, state: State): Promise<News> {
         .filter((d) => !held.has(String(d.id)))
         .map((d) => [String(d.id), Number(d.readChange)]),
     ),
-    // Only what a person allowed here or elsewhere is passed on, never what was taken on trust
-    // when joining.
-    allowed: active.filter((d) => d.isAllowed === 1).map((d) => String(d.id)),
+    allowed: active.map((d) => String(d.id)),
     removed: devices.filter((d) => d.isRemoved).map((d) => String(d.id)),
-    wanted: wanted.map((row) => String(row.hash)),
+    wanted: missed.map(([hash]) => hash).sort(),
   };
 }
 
 export const hasNews = (state: State, news: News) =>
   state.folder.seq > state.folder.published.seq ||
   state.folder.published.news !== JSON.stringify(news);
+
+/** Whether others should hear of it soon. How far this device has read can wait for the next save. */
+export function isPressing(state: State, news: News): boolean {
+  const { published } = state.folder;
+  if (state.folder.seq > published.seq || !published.news) return true;
+  const { seen: _, openedAt: __, ...told } = JSON.parse(published.news) as News;
+  const { seen: ___, openedAt: ____, ...now } = news;
+  return JSON.stringify(told) !== JSON.stringify(now);
+}
 
 const recentOf = (state: State, news: News, folder: Folder, entries: Entry[]): Recent => ({
   device: state.deviceId,
@@ -107,7 +117,6 @@ export async function save(
   state: State,
   limits: Limits = LIMITS,
 ): Promise<string | undefined> {
-  await uploadFiles(context);
   context.progress?.({ step: "saving" });
   const news = await newsOf(context, state);
   const space = await context.keys.space();
@@ -172,11 +181,15 @@ type Own = {
  * rows out. A change that only came through a relay isn't there yet. Nothing for a removed device,
  * nor for one with no folder, as after the storage was emptied or changed.
  */
-async function storedChanges(context: Connected, state: State): Promise<string> {
+async function storedChanges(
+  context: Connected,
+  state: State,
+): Promise<{ stored: string; leftOver: string[] }> {
   const folder = paths(await context.keys.space()).devices;
   const removed = await removedDevices(context);
-  const ids = (await context.storage.list(folder))
-    .map((entry) => entry.path.slice(folder.length).split("/"))
+  const listed = await context.storage.list(folder);
+  const parted = listed.map((entry) => entry.path.slice(folder.length).split("/"));
+  const ids = parted
     .filter((parts) => parts.length === 2 && parts[1] === "recent")
     .map((parts) => parts[0] as string)
     .filter((id) => id !== state.deviceId && !removed.has(id));
@@ -185,7 +198,11 @@ async function storedChanges(context: Connected, state: State): Promise<string> 
     const found = await open<Recent>(context, paths(await context.keys.space()).recent(id));
     if (found && found !== "same") stored[id] = found.value.lastChange;
   }
-  return JSON.stringify(stored);
+  // This device's base holds what they wrote, so the next tidy can delete it.
+  const leftOver = listed
+    .filter((_, i) => parted[i]?.length === 2 && removed.has(parted[i]?.[0] as string))
+    .map((entry) => entry.path);
+  return { stored: JSON.stringify(stored), leftOver };
 }
 
 /** Every item with a version, in the order they can be written. */
@@ -293,26 +310,41 @@ async function coversOf(context: Connected, stored: string): Promise<Record<stri
 export async function tidy(context: Connected, state: State): Promise<string | undefined> {
   const space = await context.keys.space();
   const { storage } = context;
-  for (const path of state.folder.garbage) await storage.delete(path);
-  await uploadFiles(context);
+  // Until `recent` was written again, others are still sent to the files that were replaced.
+  const isTold = state.folder.published.news !== "";
+  const kept = isTold ? [] : state.folder.garbage;
+  if (isTold) for (const path of state.folder.garbage) await storage.delete(path);
   context.progress?.({ step: "saving" });
   const news = await newsOf(context, state);
+  const { stored, leftOver } = await storedChanges(context, state);
+  const covers = await coversOf(context, stored);
   const folder: Folder = { ...state.folder, garbage: [] };
+  // Others read a base only when it reaches further than they have read, and this one holds
+  // changes of a device whose own folder they may never read again.
+  if (Object.entries(covers).some(([id, n]) => n > (state.folder.covers?.[id] ?? 0)))
+    folder.seq += 1;
   const n = folder.nextFile++;
-  const stored = await storedChanges(context, state);
   await put(context, paths(space).base(state.deviceId, n), {
     upTo: folder.seq,
     entries: await baseEntries(context, stored),
   } satisfies BaseFile);
   folder.garbage = [
+    ...kept,
     ...(folder.base ? [paths(space).base(state.deviceId, folder.base.n)] : []),
     ...folder.logs.map((log) => paths(space).log(state.deviceId, log.n)),
+    ...leftOver,
   ];
   folder.base = { n, upTo: folder.seq };
-  folder.covers = await coversOf(context, stored);
+  folder.covers = covers;
   folder.logs = [];
   folder.loggedSeq = folder.seq;
   folder.needsTidy = false;
+  // Kept before `recent` says so, or after a crash this device would take its own folder for a
+  // newer copy. Kept only once the base is there, because a number that no file holds would stop
+  // the others from reading on.
+  folder.published = { ...folder.published, news: "" };
+  state.folder = { ...folder };
+  await context.database.batch([saveState(state)]);
   const { tag } = await writeRecent(context, state, news, folder, []);
   folder.published = { seq: folder.seq, news: JSON.stringify(news) };
   folder.dirtySince = null;

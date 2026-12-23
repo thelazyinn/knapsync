@@ -65,6 +65,15 @@ const BUSY_REASONS = new Set([
   "quotaExceeded",
 ]);
 
+/** The sign-in itself was refused. Any other refusal may pass, so it is tried again. */
+const DENIED_REASONS = new Set([
+  "authError",
+  "insufficientPermissions",
+  "insufficientFilePermissions",
+  "appNotAuthorizedToFile",
+  "accessNotConfigured",
+]);
+
 const FULL_REASONS = new Set(["storageQuotaExceeded", "teamDriveFileLimitExceeded"]);
 
 const FIELDS = "id,name,size,version,md5Checksum,modifiedTime";
@@ -97,7 +106,7 @@ function errorCode(status: number, body: DriveErrorBody | undefined): StorageErr
     const reasons = body?.error?.errors?.map((e) => e.reason ?? "") ?? [];
     if (reasons.some((r) => BUSY_REASONS.has(r))) return "busy";
     if (reasons.some((r) => FULL_REASONS.has(r))) return "full";
-    return "denied";
+    return reasons.some((r) => DENIED_REASONS.has(r)) ? "denied" : "other";
   }
   if (status === 507) return "full";
   return status === 408 || status >= 500 ? "offline" : "other";
@@ -143,9 +152,13 @@ export function driveStorage(options: DriveOptions): SyncStorage {
   const ids = new Map<string, string>();
   /** Every file in the folder as of the last listing, kept up to date from Drive's change feed. */
   const known = new Map<string, DriveFile>();
+  /** Files not read since the last listing. Only for these does it say what is there now. */
+  const fresh = new Set<string>();
   let feedToken: string | undefined;
   let readAllAt = 0;
   let listedAt = 0;
+  /** Files written while a listing was on its way, which it may not show. */
+  let written: Map<string, DriveFile> | null = null;
 
   const request = (
     method: string,
@@ -165,6 +178,7 @@ export function driveStorage(options: DriveOptions): SyncStorage {
   function remember(name: string, file: DriveFile) {
     known.set(file.id, { ...file, name });
     ids.set(name, file.id);
+    written?.set(name, file);
   }
 
   function forget(name: string, id: string) {
@@ -224,6 +238,17 @@ export function driveStorage(options: DriveOptions): SyncStorage {
   }
 
   async function refresh(): Promise<void> {
+    const during = new Map<string, DriveFile>();
+    written = during;
+    try {
+      await readFolder();
+    } finally {
+      written = null;
+    }
+    for (const [name, file] of during) if (!ids.has(name)) remember(name, file);
+  }
+
+  async function readFolder(): Promise<void> {
     const isRecent = Date.now() - readAllAt < RESYNC_EVERY;
     if (!(feedToken && isRecent && (await catchUp()))) await readAll();
     listedAt = Date.now();
@@ -239,6 +264,8 @@ export function driveStorage(options: DriveOptions): SyncStorage {
       const chosen = pickCanonical(matches);
       if (chosen) ids.set(name, chosen.id);
     }
+    fresh.clear();
+    for (const id of ids.values()) fresh.add(id);
   }
 
   async function metadata(id: string): Promise<DriveFile | null> {
@@ -311,7 +338,8 @@ export function driveStorage(options: DriveOptions): SyncStorage {
       const listed = cached ? known.get(cached) : undefined;
       // What the last listing saw is never newer than what we download after it, so it is safe to
       // tag the bytes with it; but only a fresh check may say "same".
-      if (cached && listed && !(tag !== undefined && tagOf(listed) === tag)) {
+      const isFresh = cached !== undefined && fresh.delete(cached);
+      if (cached && listed && (tag === undefined || (isFresh && tagOf(listed) !== tag))) {
         const got = await download(cached);
         if (got) {
           const verified = safeTag(listed, got);
@@ -334,6 +362,9 @@ export function driveStorage(options: DriveOptions): SyncStorage {
         }
         forget(name, cached);
       }
+      // Of many files that are still to come, each lookup would cost as much as the whole list,
+      // which has just said that it isn't there.
+      if (path.includes("/files/") && Date.now() - listedAt < ABSENT_FOR) return null;
       const chosen = pickCanonical(await findByName(name));
       if (!chosen) return null;
       remember(name, chosen);

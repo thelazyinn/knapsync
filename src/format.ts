@@ -28,8 +28,11 @@ export type Recent = {
   seq: number;
   /** For each other device, the highest change number this one has. */
   seen: Record<string, number>;
+  /** Every device in use. Versions before 0.4 read only the devices listed here. */
   allowed: string[];
   removed: string[];
+  /** The device stopped syncing after it wrote this. */
+  hasLeft?: boolean;
   /** Files this device couldn't get. Whoever has them stores them again. */
   wanted: string[];
   /** For other devices, the change this folder includes everything up to. */

@@ -2,10 +2,11 @@
 import { createHash } from "node:crypto";
 import { serve } from "./serve.mjs";
 
-/** Quota unit weights from `.lazyinn-dev/features/sync.md` section 10. */
+/** Google's units: https://developers.google.com/workspace/drive/api/guides/limits */
 export const DRIVE_UNITS = {
   list: 100,
-  changes: 5,
+  changes: 100,
+  token: 5,
   check: 5,
   download: 200,
   save: 50,
@@ -156,7 +157,7 @@ export async function driveServer(options = {}) {
       }
 
       if (request.method === "GET" && pathname === "/drive/v3/changes/startPageToken") {
-        units += DRIVE_UNITS.changes;
+        units += DRIVE_UNITS.token;
         return json(200, { startPageToken: String(changeLog.length) });
       }
 

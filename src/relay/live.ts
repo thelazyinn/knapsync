@@ -1,18 +1,15 @@
 /**
- * What devices say to each other through a relay: what their folder holds, as soon as it changes,
- * and everything they have, to fill a new device. All of it is encrypted like a file in storage.
+ * What devices say to each other through a relay: what their folder holds, as soon as it was saved.
+ * It is encrypted like a file in storage, and storage has it already: a message that is lost costs
+ * nothing but time.
  */
-import { type Connected, type Fill, readState, type State, saveState } from "../context.js";
-import type { SqlStatement } from "../database.js";
-import { partsOf, storeFile, uploadFiles } from "../files.js";
-import { baseEntries, currentRecent, itemNames, type News } from "../folder.js";
-import { type Entry, FILE_PART, type Recent } from "../format.js";
+import type { Connected, State } from "../context.js";
+import { currentRecent, type News } from "../folder.js";
+import type { Recent } from "../format.js";
 import type { Keys } from "../keys.js";
-import { busyItems } from "../pack.js";
-import { coveredStatements, heldStatement, takeRecent } from "../read.js";
+import { takeRecent } from "../read.js";
 import {
   connectRelay,
-  PIECE,
   type Relay,
   type RelayState,
   roomUrl,
@@ -20,59 +17,42 @@ import {
   type Socket,
 } from "./client.js";
 
-/** How long to wait for an answer before asking again. */
-const ASK_AGAIN = 30_000;
-/** How long after the room changes the device that was sending has to be heard from again. */
-const SWITCH_AFTER = 15_000;
 type Body =
+  /** Someone new is here: say what you have. */
   | { type: "hello" }
-  | { type: "recent"; recent: Recent; isFilling: boolean }
-  | { type: "want"; to: string; after: string | null }
-  | {
-      type: "items";
-      to: string;
-      after: string | null;
-      next: string | null;
-      entries: Entry[];
-      done: number;
-      total: number;
-      seq: number;
-      lastChange: number;
-      /** For each other device, how far what is sent reaches. */
-      seen: Record<string, number>;
-    }
-  | { type: "wantFile"; to: string; hash: string; part: number }
-  | { type: "file"; to: string; hash: string; part: number; isMissing: boolean };
+  /**
+   * `tag` is the version storage gave it, so that a reader doesn't fetch the same file again.
+   * `isFilling` tells versions before 0.4 not to ask this device to send everything it has.
+   */
+  | { type: "recent"; recent: Recent; tag?: string; isFilling: true }
+  /** Files that others may be waiting for have been stored. */
+  | { type: "stored" };
 
 type Message = Body & { from: string };
-type Arrived = { message: Message; bytes: Uint8Array<ArrayBuffer> };
 
 const utf8 = new TextEncoder();
-/** Files are compressed already, so their messages are sealed like files. */
-const pathOf = (space: string, kind: number) => `${space}/${kind === 1 ? "files/" : ""}relay`;
+const pathOf = (space: string) => `${space}/relay`;
 
-async function seal(keys: Keys, message: Message, bytes?: Uint8Array): Promise<Uint8Array> {
+async function seal(keys: Keys, message: Message): Promise<Uint8Array> {
   const header = utf8.encode(JSON.stringify(message));
-  const plain = new Uint8Array(4 + header.length + (bytes?.length ?? 0));
+  const plain = new Uint8Array(4 + header.length);
   new DataView(plain.buffer).setUint32(0, header.length);
   plain.set(header, 4);
-  if (bytes) plain.set(bytes, 4 + header.length);
-  const kind = bytes ? 1 : 0;
-  const sealed = await keys.seal(pathOf(await keys.space(), kind), plain);
+  const sealed = await keys.seal(pathOf(await keys.space()), plain);
+  // The first byte was once the kind of message. 0 is the only one left.
   const out = new Uint8Array(1 + sealed.length);
-  out[0] = kind;
   out.set(sealed, 1);
   return out;
 }
 
 /** Null for anything that wasn't made with our key: a stranger in the room, or damage. */
-async function open(keys: Keys, data: Uint8Array): Promise<Arrived | null> {
-  const space = await keys.space();
+async function open(keys: Keys, data: Uint8Array): Promise<Message | null> {
+  if (data[0] !== 0) return null;
+  const path = pathOf(await keys.space());
   try {
-    const plain = new Uint8Array(await keys.open(pathOf(space, data[0] ?? 0), data.subarray(1)));
+    const plain = new Uint8Array(await keys.open(path, data.subarray(1)));
     const length = new DataView(plain.buffer).getUint32(0);
-    const header = new TextDecoder().decode(plain.subarray(4, 4 + length));
-    return { message: JSON.parse(header) as Message, bytes: plain.slice(4 + length) };
+    return JSON.parse(new TextDecoder().decode(plain.subarray(4, 4 + length))) as Message;
   } catch {
     return null;
   }
@@ -86,40 +66,36 @@ export type LiveOptions = {
   onRoom(): void;
 };
 
+export type Heard = {
+  /** Folders that are fully read now, with the version storage has of them. */
+  read: { device: string; tag: string }[];
+  /** Another device stored files. */
+  hasFiles: boolean;
+};
+
 export type Live = {
   /** `room` is 32 hex letters. */
   connect(address: string, room: string): void;
   disconnect(): void;
+  /** The internet is back: a lost connection is made again now. */
+  wake(): void;
   peers(): number;
   state(): RelayState | null;
-  /** Whether a device in the room will send this one everything. */
-  hasSender(): boolean;
-  /** Takes in what has arrived, and answers what was asked. */
-  take(context: Connected): Promise<{ isUrgent: boolean; hasFiles: boolean }>;
-  /** Asks for the next piece of a fill. */
-  ask(context: Connected, state: State): Promise<void>;
+  /** Takes in what has arrived. `state` is saved with it. */
+  take(context: Connected, state: State): Promise<Heard>;
   /** Sends what this device's folder says, if the others haven't heard it. */
   tell(context: Connected, state: State, news: News): Promise<void>;
+  /** Says that files were stored. */
+  tellStored(context: Connected, state: State): Promise<void>;
 };
 
 export function createLive({ socket, setTimer, onMessage, onRoom }: LiveOptions): Live {
   let relay: Relay | null = null;
   let url = "";
   let inbox: Uint8Array[] = [];
-  /** Devices here that have allowed this one, so they will send what it asks for. */
-  const senders = new Set<string>();
   let told = "";
   let needsHello = false;
-  let askedAt: number | null = null;
-  let changedAt: number | null = null;
   let isBadAddress = false;
-  let file: { hash: string; size: number; parts: Uint8Array<ArrayBuffer>[] } | null = null;
-
-  const forget = () => {
-    senders.clear();
-    told = "";
-    askedAt = null;
-  };
 
   const disconnect = () => {
     relay?.close();
@@ -128,149 +104,12 @@ export function createLive({ socket, setTimer, onMessage, onRoom }: LiveOptions)
     inbox = [];
     needsHello = false;
     isBadAddress = false;
-    file = null;
-    forget();
+    told = "";
   };
 
-  const send = async ({ keys }: Connected, message: Message, bytes?: Uint8Array) => {
-    relay?.send(await seal(keys, message, bytes));
+  const send = async ({ keys }: Connected, message: Message) => {
+    relay?.send(await seal(keys, message));
   };
-
-  /** `vouched`: allowed by a person, not only there when this device joined. */
-  async function isAllowed({ database }: Connected, id: string, vouched = true): Promise<boolean> {
-    const [row] = await database.query(
-      `SELECT 1 AS x FROM knapsync_devices WHERE id = ? AND isRemoved = 0
-       AND ${vouched ? "isAllowed = 1" : "isAllowed > 0"}`,
-      [id],
-    );
-    return row !== undefined;
-  }
-
-  /** Items that are being written, whose rows aren't to be read now. */
-  async function unsettled(context: Connected): Promise<Set<string>> {
-    const pending = await context.database.query("SELECT DISTINCT item FROM knapsync_pending");
-    return new Set([...pending.map((row) => String(row.item)), ...(await busyItems(context))]);
-  }
-
-  async function sendItems(context: Connected, state: State, to: string, after: string | null) {
-    const names = await itemNames(context);
-    const { schema } = context;
-    const order = (a: string, b: string) =>
-      schema.rank(a) - schema.rank(b) || (a < b ? -1 : a > b ? 1 : 0);
-    // Items added before `after` since it was sent are newer than `seq`, so they arrive anyway.
-    let at = after === null ? 0 : names.findIndex((name) => order(name, after) > 0);
-    if (at < 0) at = names.length;
-    const entries: Entry[] = [];
-    let size = 0;
-    const busy = await unsettled(context);
-    const from = at;
-    while (at < names.length && size < PIECE) {
-      const name = names[at] as string;
-      // Sent half written it could stay so there, so the piece ends before it.
-      if (busy.has(name)) break;
-      const found = await baseEntries(context, "{}", [name]);
-      entries.push(...found);
-      size += JSON.stringify(found).length;
-      at += 1;
-    }
-    // Nothing to send yet; it will ask again.
-    if (at === from && at < names.length) return;
-    const devices = await context.database.query(
-      `SELECT id, readChange FROM knapsync_devices WHERE readChange > 0 AND id <> ?
-       AND id NOT IN (SELECT deviceId FROM knapsync_held)`,
-      [to],
-    );
-    await send(context, {
-      type: "items",
-      from: state.deviceId,
-      to,
-      after,
-      next: at < names.length ? (names[at - 1] as string) : null,
-      entries,
-      done: at,
-      total: names.length,
-      seq: state.folder.seq,
-      lastChange: state.lastChange,
-      seen: Object.fromEntries(devices.map((d) => [String(d.id), Number(d.readChange)])),
-    });
-  }
-
-  async function sendFile(
-    context: Connected,
-    state: State,
-    { from, hash, part }: { from: string; hash: string; part: number },
-  ) {
-    const blob = await context.files.get(hash);
-    const bytes = blob?.slice(part * FILE_PART, (part + 1) * FILE_PART);
-    await send(
-      context,
-      { type: "file", from: state.deviceId, to: from, hash, part, isMissing: !bytes },
-      new Uint8Array((await bytes?.arrayBuffer()) ?? new ArrayBuffer(0)),
-    );
-  }
-
-  async function takeItems(
-    context: Connected,
-    state: State,
-    fill: Fill,
-    message: Extract<Message, { type: "items" }>,
-  ) {
-    if (message.from !== fill.from || message.after !== fill.after) return;
-    askedAt = null;
-    // The numbers that hold once everything has come are those from the start.
-    if (fill.after === null) {
-      fill.upTo = message.seq;
-      fill.lastChange = message.lastChange;
-      fill.seen = message.seen;
-    }
-    fill.after = message.next;
-    fill.done = message.done;
-    fill.total = message.total;
-    const statements: SqlStatement[] = message.entries.map((entry) =>
-      heldStatement(message.from, entry),
-    );
-    if (message.next === null) {
-      fill.hasItems = true;
-      statements.push(
-        {
-          sql: `UPDATE knapsync_devices SET readSeq = ?, readChange = ?, seenJson = ?
-                WHERE id = ?`,
-          params: [fill.upTo, fill.lastChange, JSON.stringify(fill.seen), message.from],
-        },
-        ...coveredStatements(state, fill.seen),
-      );
-      // To hear what changed there meanwhile.
-      needsHello = true;
-    }
-    await context.database.batch([...statements, saveState(state)]);
-  }
-
-  async function takeFile(
-    context: Connected,
-    state: State,
-    fill: Fill,
-    message: Extract<Message, { type: "file" }>,
-    bytes: Uint8Array<ArrayBuffer>,
-  ) {
-    if (message.from !== fill.from || message.hash !== file?.hash) return false;
-    if (message.part !== file.parts.length) return false;
-    askedAt = null;
-    if (!message.isMissing) file.parts.push(bytes);
-    if (!message.isMissing && file.parts.length < partsOf(file.size)) return false;
-    const stored = !message.isMissing && (await storeFile(context, file.hash, file.parts));
-    if (stored) {
-      await context.database.batch([
-        { sql: "UPDATE knapsync_files SET isWanted = 0 WHERE hash = ?", params: [file.hash] },
-      ]);
-      fill.files += 1;
-    } else {
-      // Left for storage to bring later.
-      fill.skipped.push(file.hash);
-    }
-    await context.database.batch([saveState(state)]);
-    file = null;
-    return stored;
-  }
 
   return {
     connect(address, room) {
@@ -295,112 +134,50 @@ export function createLive({ socket, setTimer, onMessage, onRoom }: LiveOptions)
           onMessage();
         },
         onRoom() {
-          forget();
-          changedAt = null;
+          told = "";
           needsHello = true;
           onRoom();
         },
       });
     },
     disconnect,
+    wake: () => relay?.wake(),
     peers: () => relay?.peers() ?? 0,
     state: () => (isBadAddress ? "down" : (relay?.state() ?? null)),
-    hasSender: () => senders.size > 0,
-    async take(context) {
-      let isUrgent = false;
-      let hasFiles = false;
+    async take(context, state) {
+      const heard: Heard = { read: [], hasFiles: false };
       while (inbox.length > 0) {
-        const arrived = await open(context.keys, inbox.shift() as Uint8Array);
-        const state = await readState(context.database);
-        if (!arrived || !state) continue;
-        const { message, bytes } = arrived;
-        if (message.from === state.deviceId || ("to" in message && message.to !== state.deviceId)) {
-          continue;
-        }
-        const { fill } = state.folder;
+        const message = await open(context.keys, inbox.shift() as Uint8Array);
+        if (!message || message.from === state.deviceId) continue;
         if (message.type === "hello") told = "";
+        if (message.type === "stored") heard.hasFiles = true;
         if (message.type === "recent" && message.recent.device === message.from) {
-          const taken = await takeRecent(context, state, message.recent, fill?.hasItems === false);
-          isUrgent ||= taken.isUrgent;
-          // One that is still being filled hasn't got everything to send.
-          const canSend =
-            !message.isFilling &&
-            message.recent.allowed.includes(state.deviceId) &&
-            (await isAllowed(context, message.from, false));
-          if (canSend) senders.add(message.from);
-          else senders.delete(message.from);
-        }
-        if (message.type === "want" && !fill && (await isAllowed(context, message.from))) {
-          await sendItems(context, state, message.from, message.after);
-        }
-        if (message.type === "wantFile" && (await isAllowed(context, message.from))) {
-          await sendFile(context, state, message);
-        }
-        if (message.type === "items" && fill) await takeItems(context, state, fill, message);
-        if (message.type === "file" && fill) {
-          hasFiles = (await takeFile(context, state, fill, message, bytes)) || hasFiles;
+          const isComplete = await takeRecent(context, state, message.recent);
+          if (isComplete && message.tag)
+            heard.read.push({ device: message.from, tag: message.tag });
         }
       }
-      return { isUrgent, hasFiles };
-    },
-    async ask(context, state) {
-      const { fill } = state.folder;
-      if (!fill || senders.size === 0) return;
-      if (!senders.has(fill.from)) {
-        // Starting over is costly, so the one that was sending is given a moment to return.
-        changedAt ??= context.now();
-        if (fill.from && context.now() - changedAt < SWITCH_AFTER) return;
-        // Another device numbers things differently, so it starts over.
-        Object.assign(fill, {
-          from: [...senders].sort()[0],
-          after: null,
-          hasItems: false,
-          done: 0,
-        });
-        file = null;
-        askedAt = null;
-        await context.database.batch([saveState(state)]);
-      }
-      if (askedAt !== null && context.now() - askedAt < ASK_AGAIN) return;
-      const from = state.deviceId;
-      if (!fill.hasItems) {
-        askedAt = context.now();
-        await send(context, { type: "want", from, to: fill.from, after: fill.after });
-        return;
-      }
-      if (!file) {
-        const [next] = await context.database.query(
-          `SELECT hash, byteSize FROM knapsync_files WHERE isWanted = 1 AND byteSize >= 0
-           AND hash NOT IN (SELECT value FROM json_each(?)) LIMIT 1`,
-          [JSON.stringify(fill.skipped)],
-        );
-        // Everything has come.
-        if (!next) {
-          state.folder.fill = null;
-          await context.database.batch([saveState(state)]);
-          return;
-        }
-        file = { hash: String(next.hash), size: Number(next.byteSize), parts: [] };
-      }
-      askedAt = context.now();
-      const { hash, parts } = file;
-      await send(context, { type: "wantFile", from, to: fill.from, hash, part: parts.length });
+      return heard;
     },
     async tell(context, state, news) {
       if (!relay || relay.peers() === 0) return;
+      const from = state.deviceId;
       if (needsHello) {
         needsHello = false;
         told = "";
-        await send(context, { type: "hello", from: state.deviceId });
+        await send(context, { type: "hello", from });
       }
-      const key = JSON.stringify([state.folder.seq, Boolean(state.folder.fill), news]);
+      const { seen: _, openedAt: __, ...worthTelling } = news;
+      const { ownTag: tag } = state.folder;
+      // A new version of the file is told of even when it says little: the others would fetch it.
+      const key = JSON.stringify([state.folder.seq, tag, worthTelling]);
       if (key === told) return;
-      // The files a change uses have to be there before it is heard of.
-      await uploadFiles(context);
       const recent = await currentRecent(context, state, news);
-      const isFilling = Boolean(state.folder.fill);
-      await send(context, { type: "recent", from: state.deviceId, recent, isFilling });
+      await send(context, { type: "recent", from, recent, ...(tag && { tag }), isFilling: true });
       told = key;
+    },
+    async tellStored(context, state) {
+      if (relay && relay.peers() > 0) await send(context, { type: "stored", from: state.deviceId });
     },
   };
 }

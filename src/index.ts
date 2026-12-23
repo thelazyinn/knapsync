@@ -11,7 +11,7 @@ export {
   createSync,
   type Device as SyncDevice,
   type Reason,
-  SAVE_WITHIN,
+  SAY_READ_WITHIN,
   type Status,
   type Sync,
   type SyncOptions,

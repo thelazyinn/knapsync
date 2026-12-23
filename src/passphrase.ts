@@ -1,13 +1,25 @@
 /**
- * A sync code kept in storage, locked with a passphrase. Someone with the storage can fetch the
- * file but needs the passphrase to open it, so only people who know it can join.
+ * A sync code kept in storage, so that another device can join. Locked with a passphrase, only
+ * people who know it can. Without one, getting into the storage is enough, and whoever runs the
+ * storage could read what is synced too.
  */
+import { keysFromCode } from "./keys.js";
+
 const ROUNDS = 600_000;
 const MAX_ROUNDS = 10_000_000;
 const SALT_BYTES = 16;
 const IV_BYTES = 12;
 
-type Wrapped = { v: 1; rounds: number; salt: string; iv: string; data: string };
+/** `space` tells whose file it is without opening it. Files from before it was added lack it. */
+type Locked = {
+  v: 1;
+  space?: string;
+  rounds: number;
+  salt: string;
+  iv: string;
+  data: string;
+};
+type Unlocked = { v: 2; space: string; code: string };
 
 export class PassphraseError extends Error {
   constructor(message: string) {
@@ -36,12 +48,16 @@ async function lockKey(passphrase: string, salt: Bytes, rounds: number): Promise
   );
 }
 
-/** The file to keep in storage. `rounds` is for tests; the file says how many it used. */
+/** The file to keep in storage, open without a passphrase. `rounds` is for tests. */
 export async function wrapCode(
   code: string,
-  passphrase: string,
+  passphrase: string | null,
   rounds = ROUNDS,
 ): Promise<Uint8Array> {
+  const space = await (await keysFromCode(code)).space();
+  if (passphrase === null) {
+    return utf8(JSON.stringify({ v: 2, space, code } satisfies Unlocked));
+  }
   if (!passphrase.trim()) throw new PassphraseError("A passphrase can't be empty");
   const salt = crypto.getRandomValues(new Uint8Array(SALT_BYTES)) as Bytes;
   const iv = crypto.getRandomValues(new Uint8Array(IV_BYTES)) as Bytes;
@@ -49,8 +65,9 @@ export async function wrapCode(
   const data = new Uint8Array(
     await crypto.subtle.encrypt({ name: "AES-GCM", iv }, key, utf8(code)),
   );
-  const file: Wrapped = {
+  const file: Locked = {
     v: 1,
+    space,
     rounds,
     salt: toBase64(salt),
     iv: toBase64(iv),
@@ -59,15 +76,30 @@ export async function wrapCode(
   return utf8(JSON.stringify(file));
 }
 
-/** The code inside a file from `wrapCode`. Throws a `PassphraseError` when it isn't opened. */
-export async function unwrapCode(bytes: Uint8Array, passphrase: string): Promise<string> {
-  let file: Wrapped;
+function readFile(bytes: Uint8Array): Locked | Unlocked {
   try {
-    file = JSON.parse(new TextDecoder().decode(bytes)) as Wrapped;
-    if (file.v !== 1 || !(file.rounds >= 1 && file.rounds <= MAX_ROUNDS)) throw new Error();
+    const file = JSON.parse(new TextDecoder().decode(bytes)) as Locked | Unlocked;
+    if (file.v === 2 && typeof file.code === "string" && typeof file.space === "string") {
+      return file;
+    }
+    if (file.v === 1 && file.rounds >= 1 && file.rounds <= MAX_ROUNDS) return file;
   } catch {
-    throw new PassphraseError("The sync file in storage can't be read");
+    // Said below, as for anything else that isn't such a file.
   }
+  throw new PassphraseError("The sync file in storage can't be read");
+}
+
+/** What a file from `wrapCode` says without opening it. Throws when it can't be read. */
+export function describeWrapped(bytes: Uint8Array): { isLocked: boolean; space?: string } {
+  const { v, space } = readFile(bytes);
+  return { isLocked: v === 1, ...(space !== undefined && { space }) };
+}
+
+/** The code inside a file from `wrapCode`. Throws a `PassphraseError` when it isn't opened. */
+export async function unwrapCode(bytes: Uint8Array, passphrase: string | null): Promise<string> {
+  const file = readFile(bytes);
+  if (file.v === 2) return file.code;
+  if (passphrase === null) throw new PassphraseError("This sync has a password");
   try {
     const key = await lockKey(passphrase, fromBase64(file.salt), file.rounds);
     const plain = await crypto.subtle.decrypt(
@@ -77,6 +109,6 @@ export async function unwrapCode(bytes: Uint8Array, passphrase: string): Promise
     );
     return new TextDecoder().decode(plain);
   } catch {
-    throw new PassphraseError("That passphrase is not right");
+    throw new PassphraseError("That password is not right");
   }
 }

@@ -10,7 +10,11 @@ const MESSAGES_PER_WINDOW = 400;
 const BYTES_PER_WINDOW = 96 * 1024 * 1024;
 const OPEN = 1;
 
-type Env = { ROOMS: DurableObjectNamespace<Room> };
+type Env = {
+  ROOMS: DurableObjectNamespace<Room>;
+  /** Optional totals for whoever runs the relay: a device connected, and how many are there now. */
+  COUNTS?: AnalyticsEngineDataset;
+};
 type Used = { since: number; messages: number; bytes: number };
 
 export class Room extends DurableObject<Env> {
@@ -32,6 +36,7 @@ export class Room extends DurableObject<Env> {
     } else {
       // Lets the room sleep while devices stay connected. `server.accept()` would not.
       this.ctx.acceptWebSocket(server);
+      this.env.COUNTS?.writeDataPoint({ blobs: ["connected"], doubles: [1, this.open().length] });
       this.announce();
     }
     return new Response(null, { status: 101, webSocket: client });

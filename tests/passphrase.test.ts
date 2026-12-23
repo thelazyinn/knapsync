@@ -1,5 +1,12 @@
 import { describe, expect, it } from "vitest";
-import { newCode, PassphraseError, unwrapCode, wrapCode } from "../src/index.js";
+import {
+  describeWrapped,
+  keysFromCode,
+  newCode,
+  PassphraseError,
+  unwrapCode,
+  wrapCode,
+} from "../src/index.js";
 
 const ROUNDS = 1000;
 
@@ -28,6 +35,20 @@ describe("a code locked with a passphrase", () => {
     const two = new TextDecoder().decode(await wrapCode(code, "a passphrase", ROUNDS));
     expect(one).not.toBe(two);
     expect(one).not.toContain(code.slice(0, 8));
+  });
+
+  it("says whose it is and whether it is locked, without being opened", async () => {
+    const code = await newCode();
+    const space = await (await keysFromCode(code)).space();
+    const locked = await wrapCode(code, "a passphrase", ROUNDS);
+    expect(describeWrapped(locked)).toEqual({ isLocked: true, space });
+    expect(describeWrapped(await wrapCode(code, null))).toEqual({ isLocked: false, space });
+    await expect(unwrapCode(locked, null)).rejects.toThrow("has a password");
+  });
+
+  it("opens without a passphrase when it was made without one", async () => {
+    const code = await newCode("relay.example");
+    expect(await unwrapCode(await wrapCode(code, null), null)).toBe(code);
   });
 
   it("refuses an empty passphrase and a file asking for absurd work", async () => {

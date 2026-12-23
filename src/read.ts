@@ -1,14 +1,13 @@
 /** Reads the other devices' folders into `knapsync_held`, to be applied afterwards. */
-import type { Connected, State } from "./context.js";
+import { type Connected, type State, saveState } from "./context.js";
 import type { SqlStatement } from "./database.js";
 import { type BaseFile, type Entry, type LogFile, paths, type Recent } from "./format.js";
+import { removedDevices } from "./items.js";
 import { isNewerFormat, NewerFormatError } from "./keys.js";
 import { MovedError } from "./storage.js";
 
 /** The tag of each file as last read in full, to skip what hasn't changed. */
 export type Tags = Map<string, string>;
-
-export const RESTING_AFTER = 3 * 24 * 60 * 60 * 1000;
 
 /**
  * A file, decrypted. "same" when the tag still matches. Null when it is missing, cut off or damaged:
@@ -74,73 +73,46 @@ async function entriesAfter(
   return { entries, upTo };
 }
 
-export type ReadResult = {
-  /** A device joined or stopped resting, so what is waiting should be saved at once. */
-  isUrgent: boolean;
-};
-
-/** Takes in what a device says about its folder, whether it came from storage or a relay. */
+/**
+ * Takes in what a device says about its folder, whether it came from storage or a relay. True when
+ * everything it has written is here now. Throws when it says that this device was removed.
+ */
 export async function takeRecent(
   context: Connected,
   state: State,
   recent: Recent,
-  /** Only who the device is, while this one is being filled by another. */
-  skipData = false,
-): Promise<ReadResult & { isComplete: boolean }> {
+): Promise<boolean> {
   const { database } = context;
   const id = recent.device;
+  if (recent.removed.includes(state.deviceId)) throw new MovedError(true);
   const space = await context.keys.space();
   const now = context.now();
   const [known] = await database.query("SELECT * FROM knapsync_devices WHERE id = ?", [id]);
-  // 1: allowed by a person. 2: was already there when this device joined, so it is read, but
-  // not vouched for. A device that lists us has allowed us, which makes it one of the first.
-  const listsUs = recent.allowed.includes(state.deviceId);
-  let standing = known ? Number(known.isAllowed) : state.folder.isFirstRound ? 2 : 0;
-  if (standing === 2 && listsUs) standing = 1;
-  const isRemoved = known?.isRemoved === 1;
-  const wasOpened = Number(known?.openedAt ?? 0);
-  const seenAt = Number(known?.lastSeenAt ?? now);
-  const hasOpened = recent.openedAt !== wasOpened;
-  const isUrgent = !known || (hasOpened && now - seenAt > RESTING_AFTER);
+  // What a removed device wrote is in the folder of whoever removed it.
+  if (known?.isRemoved === 1) return true;
+  const hasOpened = recent.openedAt !== Number(known?.openedAt ?? 0);
   const statements: SqlStatement[] = [
     {
       sql: `INSERT INTO knapsync_devices (id, name, isAllowed, openedAt, lastSeenAt)
-            VALUES (?, ?, ?, ?, ?) ON CONFLICT (id) DO UPDATE SET name = excluded.name,
-            isAllowed = excluded.isAllowed, openedAt = excluded.openedAt,
-            lastSeenAt = excluded.lastSeenAt`,
-      params: [id, recent.name, standing, recent.openedAt, hasOpened ? now : seenAt],
+            VALUES (?, ?, 1, ?, ?) ON CONFLICT (id) DO UPDATE SET name = excluded.name,
+            isAllowed = 1, openedAt = excluded.openedAt, lastSeenAt = excluded.lastSeenAt`,
+      params: [
+        id,
+        recent.name,
+        recent.openedAt,
+        hasOpened ? now : Number(known?.lastSeenAt ?? now),
+      ],
     },
   ];
-  if (standing === 0 || isRemoved) {
-    await database.batch(statements);
-    return { isUrgent, isComplete: false };
-  }
-  // What an allowed device has allowed or removed holds here too.
-  for (const other of standing === 1 ? recent.allowed : []) {
-    if (other === state.deviceId) continue;
-    statements.push({
-      sql: `INSERT INTO knapsync_devices (id, isAllowed, lastSeenAt) VALUES (?, 1, ?)
-            ON CONFLICT (id) DO UPDATE SET isAllowed = 1`,
-      params: [other, now],
-    });
-  }
-  for (const other of standing === 1 ? recent.removed : []) {
-    statements.push({
-      sql: `INSERT INTO knapsync_devices (id, isRemoved, lastSeenAt) VALUES (?, 1, ?)
-            ON CONFLICT (id) DO UPDATE SET isRemoved = 1`,
-      params: [other, now],
-    });
-  }
+  const gone = await removedDevices(context);
+  const news = recent.removed.filter((other) => !gone.has(other));
+  for (const other of news) statements.push(removal(other, now));
   // Someone couldn't get these, so whoever has them stores them again.
   statements.push({
     sql: `UPDATE knapsync_files SET isUploaded = 0
           WHERE isWanted = 0 AND hash IN (SELECT value FROM json_each(?))`,
     params: [JSON.stringify(recent.wanted)],
   });
-  if (skipData) {
-    await database.batch(statements);
-    return { isUrgent, isComplete: false };
-  }
   statements.push(...coveredStatements(state, recent.covers));
   const readSeq = Number(known?.readSeq ?? 0);
   let isComplete = false;
@@ -160,9 +132,24 @@ export async function takeRecent(
       });
     }
   }
+  // Everything it wrote is here, so nothing is lost by not reading it any more.
+  const isLeaving = recent.hasLeft === true && isComplete;
+  if (isLeaving) statements.push(removal(id, now));
+  if (isLeaving || news.length > 0) {
+    // This device's folder is to hold the rows of a device that is gone.
+    state.folder.needsTidy = true;
+    statements.push(saveState(state));
+  }
   await database.batch(statements);
-  return { isUrgent, isComplete };
+  return isComplete;
 }
+
+/** Stops counting a device as one in use. */
+export const removal = (id: string, now: number): SqlStatement => ({
+  sql: `INSERT INTO knapsync_devices (id, isAllowed, isRemoved, lastSeenAt) VALUES (?, 1, 1, ?)
+        ON CONFLICT (id) DO UPDATE SET isRemoved = 1`,
+  params: [id, now],
+});
 
 export const heldStatement = (deviceId: string, entry: Entry): SqlStatement => ({
   sql: "INSERT INTO knapsync_held (deviceId, item, entryJson) VALUES (?, ?, ?)",
@@ -179,44 +166,59 @@ export const coveredStatements = (state: State, covers: Record<string, number>):
       params: [other, number],
     }));
 
+/**
+ * Reads the devices whose folder changed. `isKnownOnly` asks only about the devices seen before,
+ * which costs far less than a list on a service that counts requests.
+ */
 export async function readOthers(
   context: Connected,
   state: State,
   tags: Tags,
-  skipData = false,
-): Promise<ReadResult> {
-  const { database, storage, keys } = context;
-  const space = await keys.space();
-  const folder = paths(space).devices;
-  const listed = await storage.list(folder);
-  if (listed.some((entry) => entry.path === paths(space).moved))
-    await checkMoved(context, state.deviceId);
-  const ids = listed
-    .map((entry) => entry.path.slice(folder.length).split("/"))
-    .filter((parts) => parts.length === 2 && parts[1] === "recent")
-    .map((parts) => parts[0] as string)
-    .filter((id) => id !== state.deviceId)
-    .sort();
-  const byPath = new Map(listed.map((entry) => [entry.path, entry]));
-  let isUrgent = false;
-  for (const id of ids) {
-    const path = paths(space).recent(id);
+  isKnownOnly = false,
+): Promise<void> {
+  const { database } = context;
+  const space = await context.keys.space();
+  const listed = isKnownOnly
+    ? await knownDevices(context, space)
+    : await listDevices(context, state);
+  for (const { id, path, tag } of listed) {
     const knownTag = tags.get(path);
-    if (knownTag !== undefined && byPath.get(path)?.tag === knownTag) continue;
+    if (tag !== undefined && knownTag === tag) continue;
     const found = await open<Recent>(context, path, knownTag);
     if (!found && state.folder.isFirstRound) {
       // There when this device joined, so it is one of the user's, readable yet or not.
       await database.batch([
         {
-          sql: "INSERT OR IGNORE INTO knapsync_devices (id, isAllowed, lastSeenAt) VALUES (?, 2, ?)",
+          sql: "INSERT OR IGNORE INTO knapsync_devices (id, isAllowed, lastSeenAt) VALUES (?, 1, ?)",
           params: [id, context.now()],
         },
       ]);
     }
     if (!found || found === "same" || found.value.device !== id) continue;
-    const taken = await takeRecent(context, state, found.value, skipData);
-    isUrgent ||= taken.isUrgent;
-    if (taken.isComplete && found.tag) tags.set(path, found.tag);
+    const isComplete = await takeRecent(context, state, found.value);
+    if (isComplete && found.tag) tags.set(path, found.tag);
   }
-  return { isUrgent };
+}
+
+type Listed = { id: string; path: string; tag?: string };
+
+async function knownDevices({ database }: Connected, space: string): Promise<Listed[]> {
+  const rows = await database.query(
+    "SELECT id FROM knapsync_devices WHERE isRemoved = 0 ORDER BY id",
+  );
+  return rows.map(({ id }) => ({ id: String(id), path: paths(space).recent(String(id)) }));
+}
+
+async function listDevices(context: Connected, state: State): Promise<Listed[]> {
+  const space = await context.keys.space();
+  const folder = paths(space).devices;
+  const listed = await context.storage.list(folder);
+  if (listed.some((entry) => entry.path === paths(space).moved))
+    await checkMoved(context, state.deviceId);
+  return listed
+    .map((entry) => ({ ...entry, parts: entry.path.slice(folder.length).split("/") }))
+    .filter(({ parts }) => parts.length === 2 && parts[1] === "recent")
+    .map(({ parts, path, tag }) => ({ id: parts[0] as string, path, tag }))
+    .filter(({ id }) => id !== state.deviceId)
+    .sort((a, b) => (a.id < b.id ? -1 : 1));
 }

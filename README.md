@@ -2,11 +2,11 @@
 
 Encrypted sync for SQLite apps, through storage your users already have. It asks before replacing anything.
 
-> **Early. Don't rely on it yet.** Devices can record, encrypt and sync changes, ask about conflicts and remove a lost device. WebDAV and S3 are built in, tested against pretend servers only so far. The relay is tested in Cloudflare's local runtime only. Everything may change, including the file format.
+> **Early. Don't rely on it yet.** Devices can record, encrypt and sync changes, ask about conflicts and remove a lost device. Google Drive, WebDAV and S3 are built in, tested mostly against pretend servers so far. The relay is tested in Cloudflare's local runtime only. Everything may change, including the file format.
 
 ## The idea
 
-- **No server of yours holds user data.** Changes are saved to the user's own storage. WebDAV and S3 work now, Google Drive is planned, and other services can be added.
+- **No server of yours holds user data.** Changes are saved to the user's own storage. Google Drive, WebDAV and S3 work now, and other services can be added.
 - **Encrypted on the device.** The storage service only sees unreadable files.
 - **It asks.** When two devices changed the same thing, the user chooses. Once they have chosen, the other devices take that answer and say so.
 - **Fast when devices are open together.** An optional relay passes encrypted changes between them and keeps nothing. You can run your own.
@@ -52,9 +52,11 @@ Both take the `fetch` to use, so your app decides where passwords live: `signedF
 
 ### The relay
 
-A code made with `newCode("relay.example.com")` carries a relay's address, and every device that types the code uses it. While another device is in the room, changes pass through the relay as well as the storage, and a new device is filled from one that is already set up. `status()` says how that is going, and `fillFromStorage()` stops waiting for the other device. Without a relay, or with it down, everything goes through storage.
+A code made with `newCode("relay.example.com")` carries a relay's address, and every device that types the code uses it. While another device is in the room, each change also goes through the relay, right after it was saved to storage. New devices read everything from storage. Without a relay, or with it down, everything still arrives, only later.
 
 `listen(true)` joins the room even when no other device is known, for a screen where a new device is expected, and `listen(false)` leaves it again.
+
+Call `wake()` and then `round()` when the internet is back or the app is opened again. Otherwise the next try waits for its turn, which can take up to five minutes after a long time offline.
 
 The relay itself is in [`relay/`](relay/), ready to put on your own Cloudflare account.
 

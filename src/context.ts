@@ -25,9 +25,14 @@ export type Context = {
   files: Files;
   schema: Schema;
   now(): number;
+  /** Called while a long apply is under way, so that screens fill up as it goes. */
+  arrived?(items: string[], replaced: string[]): void;
 };
 
-export type Connected = Context & { storage: SyncStorage; keys: Keys };
+/** Files that storage didn't have when they were asked for: how often, and when they are tried next. */
+export type Misses = Map<string, { tries: number; nextAt: number }>;
+
+export type Connected = Context & { storage: SyncStorage; keys: Keys; misses: Misses };
 
 /** What this device's folder in storage holds, or is about to. */
 export type Folder = {
@@ -55,42 +60,15 @@ export type Folder = {
   space: string;
   /** Changes of other devices that this folder includes too. */
   covers: Record<string, number>;
-  /** Set while another device is sending this new one everything through a relay. */
-  fill: Fill | null;
+  /** This device joined a sync that others have, and hasn't found any of them yet. */
+  isJoining?: boolean;
+  /** The newest version read of each device's `recent`, so opening the app reads only what changed. */
+  tags?: Record<string, string>;
+  /** The version of this device's own `recent`. */
+  ownTag?: string;
   /** The random part of the relay room's name, as found in the storage space. */
   room?: { space: string; value: string };
 };
-
-export type Fill = {
-  /** The device sending. Empty until one is there. */
-  from: string;
-  /** The last item received, so a lost connection continues from there. */
-  after: string | null;
-  /** The sender's numbers when it began, which hold once every item has come. */
-  upTo: number;
-  lastChange: number;
-  seen: Record<string, number>;
-  done: number;
-  total: number;
-  hasItems: boolean;
-  /** How many files have come. */
-  files: number;
-  /** Files the sender doesn't have. */
-  skipped: string[];
-};
-
-export const newFill = (): Fill => ({
-  from: "",
-  after: null,
-  upTo: 0,
-  lastChange: 0,
-  seen: {},
-  done: 0,
-  total: 0,
-  hasItems: false,
-  files: 0,
-  skipped: [],
-});
 
 export const newFolder = (): Folder => ({
   seq: 0,
@@ -108,7 +86,6 @@ export const newFolder = (): Folder => ({
   isRepublishing: false,
   space: "",
   covers: {},
-  fill: null,
 });
 
 export type State = { deviceId: string; name: string; lastChange: number; folder: Folder };

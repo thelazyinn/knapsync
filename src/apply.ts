@@ -42,6 +42,9 @@ import {
   writeRow,
 } from "./tables.js";
 
+/** Items applied before screens are told, while there are more. */
+const TELL_EVERY = 40;
+
 type Held = { id: number; deviceId: string; entry: Entry };
 
 /** False when the entries name a table or column from a newer app. */
@@ -320,6 +323,8 @@ export async function applyHeld(context: Connected, state: State): Promise<Appli
   // Everything read and not yet applied, ready or not.
   const waiting = new Set(rows.map((row) => String(row.item)));
   const later: Pointer[] = [];
+  /** Items whose links are filled in at the end, which changes them once more. */
+  const linked = new Set<string>();
   let done = 0;
   for (const name of order) {
     context.progress?.({ step: "applying", done, total: order.length });
@@ -346,6 +351,10 @@ export async function applyHeld(context: Connected, state: State): Promise<Appli
         result.items.push(name);
         waiting.delete(name);
         later.push(...points);
+        if (points.length > 0) linked.add(name);
+        if (result.items.length >= TELL_EVERY) {
+          context.arrived?.(result.items.splice(0), result.replaced.splice(0));
+        }
       }
     } catch (error) {
       state.folder.seq = seq;
@@ -358,6 +367,7 @@ export async function applyHeld(context: Connected, state: State): Promise<Appli
     await context.database.batch(
       unrecorded(links.map((p) => relink(p.table, p.keyJson, p.link.column, p.id))),
     );
+    result.items = [...new Set([...result.items, ...linked])];
   }
   return result;
 }

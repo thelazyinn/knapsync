@@ -1,8 +1,8 @@
 # knapsync relay
 
 A small server that makes [knapsync](../README.md) quicker. While two or more of your devices are open,
-it passes their changes between them in about a second. It also fills a new device from one that is
-already set up.
+it passes their changes between them in about a second. Changes are always saved
+to your storage first, so nothing depends on it.
 
 It is optional. Without it, devices sync through your storage alone.
 
@@ -28,6 +28,17 @@ room id, internet addresses, times and message sizes. It stores nothing and has 
 A room's name is made from your sync code and a random file in your storage, so someone who only has
 the code can't find your room. Anyone who does know a room id can join and send noise into it, but
 can't read or forge anything.
+
+## Counting connections
+
+Off unless you turn it on. To see how many devices connect, add this to `wrangler.jsonc`:
+
+```jsonc
+"analytics_engine_datasets": [{ "binding": "COUNTS", "dataset": "knapsync_relay" }]
+```
+
+Each connection then adds one to a total, with how many devices are in the room at that moment. No
+room id, address or device is written.
 
 ## Limits
 

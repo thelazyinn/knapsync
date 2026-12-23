@@ -124,7 +124,7 @@ describe("Google Drive storage", () => {
     expect(server.units).toBe(5);
   });
 
-  it("uses quota within sync.md section 10 for one reply without a relay", async () => {
+  it("stays within a few calls for one reply without a relay", async () => {
     const server = await driveServer();
     servers.push(server);
     const code = await newCode();
@@ -138,8 +138,6 @@ describe("Google Drive storage", () => {
       }
     };
     await settle([phone, laptop]);
-    await phone.sync.allow("device-laptop");
-    await laptop.sync.allow("device-phone");
     await settle([phone, laptop]);
 
     // Steady-state single write on phone, saved and read by laptop (no relay).
@@ -152,9 +150,7 @@ describe("Google Drive storage", () => {
     await phone.sync.round({ save: true });
     await laptop.sync.round({ save: true });
 
-    // sync.md section 10: ~260 units without relay (50 save + 5 check + 200 download = 255,
-    // plus any list calls when polling folders; verify it stays well under 600 and saves only
-    // rewrite `recent` via PATCH rather than listing every check).
+    // Each looks at its own file and lists (105); one saves (50), the other downloads (200).
     expect(await laptop.content()).toContain("Hello");
     const writes = server.requests.filter((r) => r.method === "POST" || r.method === "PATCH");
     expect(writes.length).toBeGreaterThan(0);
@@ -265,8 +261,6 @@ describe("Google Drive storage", () => {
         }
       };
       await settle();
-      await phone.sync.allow("device-laptop");
-      await laptop.sync.allow("device-phone");
       if (fault === "rateLimit403") server.driveFaults.rateLimit403 = 0.2;
       else server.faults[fault] = 0.15;
       for (let i = 0; i < 6; i++) {
@@ -289,7 +283,7 @@ describe("Google Drive storage", () => {
     });
   }
 
-  it("defers Drive writes when both devices are connected via the relay", async () => {
+  it("costs one save and one check when the relay carries the change", async () => {
     const server = await driveServer();
     servers.push(server);
     const relay = pretendRelay();
@@ -321,22 +315,23 @@ describe("Google Drive storage", () => {
     };
     const phone = await notesDevice("phone", connect(server), code, clock, {
       setTimer,
+      pollEvery: 30_000,
       socket: (url) => relay.socket(url),
     });
     devices.push(phone);
     await phone.sync.round({ save: true });
     const laptop = await notesDevice("laptop", connect(server), code, clock, {
       setTimer,
+      pollEvery: 30_000,
       socket: (url) => relay.socket(url),
     });
     devices.push(laptop);
     await laptop.sync.round({ save: true });
     await phone.sync.round();
     await pump();
-    await phone.sync.allow("device-laptop");
     await pump();
 
-    // One reply while both devices are online: relay delivers it, Drive write waits.
+    // One reply while both devices are online: saved, then sent. Nobody downloads it.
     server.resetUnits();
     const beforeWrites = server.requests.filter(
       (r) => r.method === "POST" || r.method === "PATCH",
@@ -354,13 +349,94 @@ describe("Google Drive storage", () => {
     const afterWrites = server.requests.filter(
       (r) => r.method === "POST" || r.method === "PATCH",
     ).length;
-    expect(afterWrites).toBe(beforeWrites);
-    // Zero Drive uploads or downloads; only the pre-save check (1 list + 1 metadata check = 105 units).
+    expect(afterWrites).toBe(beforeWrites + 1);
     const afterDownloads = server.requests.filter((r) => r.url.includes("alt=media")).length;
     expect(afterDownloads).toBe(beforeDownloads);
-    expect(server.units).toBeLessThanOrEqual(110);
+    expect(server.units).toBe(55);
     await phone.sync.close();
     await laptop.sync.close();
+  });
+
+  it("downloads a changed file once, not on every look until the next listing", async () => {
+    const server = await driveServer();
+    servers.push(server);
+    const writer = connect(server);
+    const reader = connect(server);
+    await writer.write("a/recent", new Uint8Array([1]));
+    const [first] = await reader.list("a/");
+    await writer.write("a/recent", new Uint8Array([2]));
+    const found = await reader.read("a/recent", first?.tag);
+    if (!found || found === "same") throw new Error("The change wasn't read");
+    expect([...found.bytes]).toEqual([2]);
+    server.resetUnits();
+    expect(await reader.read("a/recent", found.tag)).toBe("same");
+    expect(server.units).toBe(5);
+  });
+
+  /** Two devices without a relay, on a clock the test moves. */
+  async function pairOnClock() {
+    const server = await driveServer();
+    servers.push(server);
+    const clock = { time: 1_000_000 };
+    const code = await newCode("");
+    const timers = new Set<{ at: number; run: () => void }>();
+    const options = {
+      pollEvery: 45_000,
+      setTimer(ms: number, run: () => void) {
+        const timer = { at: clock.time + ms, run };
+        timers.add(timer);
+        return () => timers.delete(timer);
+      },
+    };
+    const phone = await notesDevice("phone", connect(server), code, clock, options);
+    const laptop = await notesDevice("laptop", connect(server), code, clock, options);
+    const wait = async (ms: number) => {
+      const end = clock.time + ms;
+      for (;;) {
+        const next = [...timers].sort((a, b) => a.at - b.at)[0];
+        if (!next || next.at > end) break;
+        timers.delete(next);
+        clock.time = Math.max(clock.time, next.at);
+        next.run();
+        await phone.sync.settled();
+        await laptop.sync.settled();
+      }
+      clock.time = end;
+    };
+    for (const device of [phone, laptop, phone, laptop]) await device.sync.round({ save: true });
+    await wait(20 * 60_000);
+    return { server, clock, phone, laptop, wait, timers };
+  }
+
+  it("asks only for the other device's file between full listings", async () => {
+    const { server, wait } = await pairOnClock();
+    server.resetUnits();
+    await wait(60 * 60_000);
+    // Each device: 80 looks at 5 units, and a full listing every ten minutes at 100 and its own file.
+    expect(server.units).toBeLessThan(2 * (80 * 5 + 7 * 110));
+  });
+
+  it("saves first after a refusal, without listing everything again", async () => {
+    const { server, clock, phone, laptop, wait, timers } = await pairOnClock();
+    await laptop.sync.close();
+    // Just after a look, so that the next one isn't due yet.
+    await wait(45_000);
+    const due = Math.min(...[...timers].map((timer) => timer.at));
+    await wait(due - clock.time);
+    server.driveFaults.rateLimit429 = 1;
+    await phone.run("INSERT INTO folders VALUES ('f', 'Pine', 1)");
+    phone.sync.changed();
+    await wait(3_000);
+    expect(phone.sync.status()).toMatchObject({ state: "problem", reason: "busy" });
+    server.driveFaults.rateLimit429 = 0;
+    server.resetUnits();
+    // Writing more is no reason to ask a busy service sooner.
+    phone.sync.changed();
+    await wait(3_000);
+    expect(server.units).toBe(0);
+    await wait(30_000);
+    expect(phone.sync.status().state).toBe("ready");
+    expect(server.units).toBe(55);
   });
 });
 
