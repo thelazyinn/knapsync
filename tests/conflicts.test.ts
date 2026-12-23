@@ -18,9 +18,6 @@ async function devicesWith(options: Record<string, Partial<SyncOptions>>, ...nam
     all.push(device);
     for (const other of all.slice(0, -1)) {
       await other.sync.round();
-      for (const found of await other.sync.devices()) {
-        if (!found.isAllowed) await other.sync.allow(found.id);
-      }
     }
     await device.sync.round();
   }
@@ -190,71 +187,112 @@ describe("old values", () => {
 });
 
 describe("removing a device", () => {
-  it("tells the others before it empties anything, and keeps earlier removals named", async () => {
-    const { storage, all } = await devices("phone", "laptop", "lost", "other");
-    const [phone, laptop, lost, other] = all as [
-      NotesDevice,
-      NotesDevice,
-      NotesDevice,
-      NotesDevice,
-    ];
-    await catchUp(lost, other, phone, laptop);
-    const found = await phone.sync.devices();
-    const first = found.find((d) => d.name === "lost");
-    const second = found.find((d) => d.name === "other");
+  it("turns it off, keeps what it wrote, and asks nothing of the others", async () => {
+    const { storage, all, code, clock } = await devices("phone", "laptop", "lost");
+    const [phone, laptop, lost] = all as [NotesDevice, NotesDevice, NotesDevice];
+    await catchUp(...all);
+    // Nobody has read this yet.
+    await lost.run("INSERT INTO folders VALUES ('f', 'From the lost one', 1)");
+    await lost.sync.round();
+    expect(await phone.sync.removeDevice("device-lost")).toMatchObject({ state: "ready" });
+    expect(await laptop.sync.round()).toMatchObject({ state: "ready" });
+    expect(await laptop.content()).toBe(await phone.content());
+    expect(await phone.database.query("SELECT id FROM folders")).toHaveLength(1);
+
+    await lost.run("INSERT INTO folders VALUES ('g', 'Unheard', 1)");
+    expect(await lost.sync.round()).toMatchObject({ state: "paused", reason: "removed" });
+    await catchUp(phone, laptop);
+    expect(await phone.database.query("SELECT id FROM folders")).toHaveLength(1);
+    const listed = (await laptop.sync.devices()).find((d) => d.name === "lost");
+    expect(listed?.isRemoved).toBe(true);
+
+    const joiner = await notesDevice("new", storage, code, clock);
+    await catchUp(joiner);
+    expect(await joiner.content()).toBe(await phone.content());
+  });
+
+  it("still brings its last changes to a device that hadn't read them", async () => {
+    // The name sorts after the phone, so the laptop hears of the removal first.
+    const { all } = await devices("laptop", "phone", "watch");
+    const [laptop, phone, watch] = all as [NotesDevice, NotesDevice, NotesDevice];
+    await catchUp(...all);
+    await watch.run("INSERT INTO folders VALUES ('f', 'From the watch', 1)");
+    await watch.sync.round();
+    await phone.sync.removeDevice("device-watch");
+    await laptop.sync.round();
+    expect(await laptop.database.query("SELECT id FROM folders")).toHaveLength(1);
+  });
+
+  it("holds after its files were cleared away", async () => {
+    const { storage, all, code, clock } = await devices("phone", "lost");
+    const [phone, lost] = all as [NotesDevice, NotesDevice];
+    await lost.run("INSERT INTO folders VALUES ('f', 'From the lost one', 1)");
+    await catchUp(lost, phone);
+    await phone.sync.removeDevice("device-lost");
+    // The next tidy deletes what the first one replaced.
+    const [row] = await phone.database.query("SELECT folderJson FROM knapsync_state");
+    const folder = { ...JSON.parse(String(row?.folderJson)), needsTidy: true };
+    await phone.run("UPDATE knapsync_state SET folderJson = ?", JSON.stringify(folder));
+    await phone.sync.round();
+    expect([...storage.files.keys()].filter((path) => path.includes("device-lost"))).toEqual([]);
+
+    expect(await lost.sync.round()).toMatchObject({ state: "paused", reason: "removed" });
+    expect([...storage.files.keys()].filter((path) => path.includes("device-lost"))).toEqual([]);
+    const joiner = await notesDevice("new", storage, code, clock);
+    await catchUp(joiner);
+    expect(await joiner.content()).toBe(await phone.content());
+  });
+});
+
+describe("leaving", () => {
+  it("saves the last changes and takes the device off the others' lists", async () => {
+    const { storage, all, code, clock } = await devices("phone", "laptop");
+    const [phone, laptop] = all as [NotesDevice, NotesDevice];
+    await laptop.run("INSERT INTO folders VALUES ('f', 'The last one', 1)");
+    await laptop.sync.leave();
+    await phone.sync.round();
+    expect(await phone.database.query("SELECT id FROM folders")).toHaveLength(1);
+    expect(await phone.sync.devices()).toMatchObject([{ name: "laptop", isRemoved: true }]);
+    await phone.sync.leave();
+
+    // Everyone left, and what they had is still there for whoever comes next.
+    const joiner = await notesDevice("new", storage, code, clock);
+    await catchUp(joiner);
+    expect(await joiner.database.query("SELECT id FROM folders")).toHaveLength(1);
+  });
+});
+
+describe("moving to a new code", () => {
+  it("tells the others before it empties anything", async () => {
+    const { storage, all } = await devices("phone", "laptop");
+    const [phone, laptop] = all as [NotesDevice, NotesDevice];
     const remove = storage.delete.bind(storage);
     storage.delete = async () => {
       throw new Error("The app was closed");
     };
-    await expect(phone.sync.removeDevice(first?.id ?? "")).rejects.toThrow("The app was closed");
+    await expect(phone.sync.moveOn()).rejects.toThrow("The app was closed");
     storage.delete = remove;
-    // Nothing was deleted yet, but the others already stop.
     expect(await laptop.sync.round()).toMatchObject({ state: "paused", reason: "moved" });
-    expect(await lost.sync.round()).toMatchObject({ state: "paused", reason: "removed" });
-    await phone.sync.removeDevice(second?.id ?? "");
-    expect(await other.sync.round()).toMatchObject({ state: "paused", reason: "removed" });
-    expect(await lost.sync.round()).toMatchObject({ state: "paused", reason: "removed" });
   });
 
-  it("moves everyone on without removing anyone, when no device is named", async () => {
-    const { storage, all } = await devices("phone", "laptop");
+  it("takes everyone along, and nothing is written in the old place", async () => {
+    const { storage, all, clock } = await devices("phone", "laptop");
     const [phone, laptop] = all as [NotesDevice, NotesDevice];
-    await catchUp(phone, laptop);
-    await phone.sync.removeDevice(null);
+    await laptop.run("INSERT INTO folders VALUES ('f', 'Folder', 1)");
+    await catchUp(laptop, phone);
+    await phone.sync.moveOn();
     const next = await newCode();
-    phone.sync.connect(storage, await keysFromCode(next));
-    await phone.sync.round();
-    expect(await laptop.sync.round()).toMatchObject({ state: "paused", reason: "moved" });
-    expect((await phone.sync.devices()).every((d) => !d.isRemoved)).toBe(true);
-  });
-
-  it("moves the others to a new code, and shuts the removed one out", async () => {
-    const { storage, all, clock } = await devices("phone", "laptop", "lost");
-    const [phone, laptop, lost] = all as [NotesDevice, NotesDevice, NotesDevice];
-    await lost.run("INSERT INTO folders VALUES ('f', 'From the lost one', 1)");
-    await catchUp(lost, phone, laptop);
-    const gone = (await phone.sync.devices()).find((d) => d.name === "lost");
-    await phone.sync.removeDevice(gone?.id ?? "");
-    const next = await newCode();
-    phone.sync.connect(storage, await keysFromCode(next));
-    await phone.sync.round();
-
     const space = await (await keysFromCode(next)).space();
-    const abandoned = () => [...storage.files.keys()].filter((path) => !path.startsWith(space));
-    const old = abandoned();
+    phone.sync.connect(storage, await keysFromCode(next));
+    await phone.sync.round();
+    const old = () => [...storage.files.keys()].filter((path) => !path.startsWith(space));
+    const before = old();
     expect(await laptop.sync.round()).toMatchObject({ state: "paused", reason: "moved" });
-    expect(await lost.sync.round()).toMatchObject({ state: "paused", reason: "removed" });
-    // Nothing more is written where the removed device can read it.
-    expect(abandoned()).toEqual(old);
+    expect(old()).toEqual(before);
     laptop.sync.connect(storage, await keysFromCode(next));
     await phone.run("INSERT INTO folders VALUES ('g', 'Afterwards', 1)");
     await catchUp(phone, laptop);
     expect(await laptop.content()).toBe(await phone.content());
-    await lost.run("INSERT INTO folders VALUES ('h', 'Unheard', 1)");
-    await lost.sync.round();
-    await catchUp(phone, laptop);
-    expect(await phone.database.query("SELECT id FROM folders ORDER BY id")).toHaveLength(2);
-
     const joiner = await notesDevice("new", storage, next, clock);
     await catchUp(joiner);
     expect(await joiner.content()).toBe(await phone.content());

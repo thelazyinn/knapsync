@@ -134,7 +134,6 @@ for (const service of [S3, WEBDAV]) {
         const phone = await notesDevice("phone", connect(), code);
         const laptop = await notesDevice("laptop", connect(), code);
         await settle([phone, laptop]);
-        await phone.sync.allow("device-laptop");
         server.faults[fault] = 0.15;
         for (let i = 0; i < 6; i++) {
           await write(i % 2 ? phone : laptop, `note-${i}`);

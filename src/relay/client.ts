@@ -22,6 +22,8 @@ export type Relay = {
   /** Other devices in the room. */
   peers(): number;
   state(): RelayState;
+  /** Tries again now, unless the room turned us away. */
+  wake(): void;
   close(): void;
 };
 
@@ -111,6 +113,7 @@ export function connectRelay({ url, socket, setTimer, onMessage, onRoom }: Relay
   let peers = 0;
   let retry = 0;
   let isClosed = false;
+  let isRefused = false;
   let cancel: (() => void) | null = null;
 
   const wait = (ms: number, run: () => void) => {
@@ -130,8 +133,8 @@ export function connectRelay({ url, socket, setTimer, onMessage, onRoom }: Relay
     peers = 0;
     if (isClosed) return;
     // A room that turned us away won't have changed its mind a second later.
-    const refused = next === "old" || code === CLOSE.full || code === CLOSE.tooFast;
-    retry = refused ? LAST_RETRY : Math.min(retry ? retry * 2 : FIRST_RETRY, LAST_RETRY);
+    isRefused = next === "old" || code === CLOSE.full || code === CLOSE.tooFast;
+    retry = isRefused ? LAST_RETRY : Math.min(retry ? retry * 2 : FIRST_RETRY, LAST_RETRY);
     wait(retry * (1 + Math.random()), open);
     if (had === "open" || next === "old") onRoom();
   };
@@ -191,6 +194,12 @@ export function connectRelay({ url, socket, setTimer, onMessage, onRoom }: Relay
     },
     peers: () => peers,
     state: () => state,
+    wake() {
+      if (isClosed || current || isRefused) return;
+      cancel?.();
+      retry = 0;
+      open();
+    },
     close() {
       isClosed = true;
       cancel?.();

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { keysFromCode, newCode, type Status, StorageError } from "../src/index.js";
+import { keysFromCode, newCode, StorageError } from "../src/index.js";
 import { type PretendStorage, pretendStorage, STORAGE_CHECKS } from "../src/testing.js";
 import { type Clock, type NotesDevice, notesDevice } from "./device.js";
 import { KINDS } from "./notes-app.js";
@@ -24,8 +24,7 @@ async function pair(
   await phone.sync.round();
   const laptop = await notesDevice("laptop", storage, code, clock);
   await laptop.sync.round();
-  const [asked] = await phone.sync.round().then(() => phone.sync.devices());
-  await phone.sync.allow(asked?.id ?? "");
+  await phone.sync.round();
   await laptop.sync.round();
   return { storage, clock, code, phone, laptop };
 }
@@ -111,40 +110,6 @@ describe("two devices", () => {
     expect(await laptop.content()).toBe(await phone.content());
   });
 
-  it("reads another device only once it is allowed", async () => {
-    const storage = pretendStorage();
-    const code = await newCode();
-    const phone = await notesDevice("phone", storage, code);
-    await phone.sync.round();
-    const stranger = await notesDevice("stranger", storage, code);
-    await write(stranger, "a");
-    await stranger.sync.round();
-    await phone.sync.round();
-
-    expect(await phone.database.query("SELECT id FROM notes")).toEqual([]);
-    expect(await phone.sync.devices()).toMatchObject([{ name: "stranger", isAllowed: false }]);
-  });
-
-  it("doesn't pass on a device it only found when it joined", async () => {
-    const storage = pretendStorage();
-    const code = await newCode();
-    const phone = await notesDevice("phone", storage, code);
-    await phone.sync.round();
-    const stranger = await notesDevice("stranger", storage, code);
-    await stranger.sync.round();
-    const laptop = await notesDevice("laptop", storage, code);
-    await laptop.sync.round();
-    await phone.sync.round();
-    const found = (await phone.sync.devices()).find((d) => d.name === "laptop");
-    await phone.sync.allow(found?.id ?? "");
-    await laptop.sync.round();
-    await phone.sync.round();
-
-    expect(await phone.sync.devices()).toContainEqual(
-      expect.objectContaining({ name: "stranger", isAllowed: false }),
-    );
-  });
-
   it("starts from what both already had", async () => {
     const storage = pretendStorage();
     const code = await newCode();
@@ -155,7 +120,6 @@ describe("two devices", () => {
     await write(laptop, "b");
     await laptop.sync.round();
     await phone.sync.round();
-    await phone.sync.allow((await phone.sync.devices())[0]?.id ?? "");
     await settleDown([phone, laptop]);
 
     expect(await laptop.content()).toBe(await phone.content());
@@ -187,7 +151,8 @@ describe("a storage that misbehaves", () => {
         expect(await phone.database.query("SELECT id FROM notes"), `seed ${seed}`).toHaveLength(6);
         storage.faults = {};
         await settleDown([phone, laptop], 5);
-        for (let i = 0; i < 3; i++) await phone.sync.round().then(() => laptop.sync.round());
+        for (let i = 0; i < 3; i++)
+          await phone.sync.round({ save: true }).then(() => laptop.sync.round());
         expect([...laptop.files.keys()].sort()).toEqual([...phone.files.keys()].sort());
       }
     });
@@ -271,7 +236,8 @@ describe("an older copy of the merged file", () => {
       const result = await original(path, bytes);
       if (isBase(path) && !older) {
         older = [path, bytes];
-        storage.stopAfter = storage.writes;
+        // Stored, but the answer is lost, so it is written again under the same name.
+        throw new StorageError("offline", "No answer");
       }
       return result;
     };
@@ -279,7 +245,6 @@ describe("an older copy of the merged file", () => {
       await write(phone, id);
       await phone.sync.round();
     }
-    storage.stopAfter = null;
     await phone.sync.round({ save: true });
     const [path, bytes] = older as [string, Uint8Array];
     const newer = storage.files.get(path) as Uint8Array;
@@ -309,48 +274,31 @@ describe("when to save", () => {
     expect((await writesFor(phone, storage)).writes).toBeGreaterThan(0);
   });
 
-  it("waits up to 10 minutes when only one device is in use", async () => {
+  it("saves every change at once on a shared limit too", async () => {
     const storage = pretendStorage({ sharedLimit: true });
-    const clock = { time: 1_000_000 };
-    const phone = await notesDevice("phone", storage, await newCode(), clock);
-    await phone.sync.round({ save: true });
+    const { phone } = await pair(storage);
     await phone.run("INSERT INTO history VALUES ('1', 'x')");
+    const { status, writes } = await writesFor(phone, storage);
+    expect(writes).toBe(1);
+    expect(status.isWaiting).toBe(false);
+  });
 
-    const first = await writesFor(phone, storage);
+  it("says how far it has read within 10 minutes when the limit is shared", async () => {
+    const storage = pretendStorage({ sharedLimit: true });
+    const { phone, laptop, clock } = await pair(storage);
+    await phone.run("INSERT INTO history VALUES ('1', 'x')");
+    await phone.sync.round();
+    const first = await writesFor(laptop, storage);
     expect(first.writes).toBe(0);
-    expect((first.status as Status).isWaiting).toBe(true);
-    clock.time += 9 * MINUTE;
-    expect((await writesFor(phone, storage)).writes).toBe(0);
-    clock.time += MINUTE;
-    expect((await writesFor(phone, storage)).writes).toBe(1);
-    expect((await writesFor(phone, storage)).writes).toBe(0);
-  });
-
-  it("saves at once when the app is left or another device in use lacks the change", async () => {
-    const storage = pretendStorage({ sharedLimit: true });
-    const { phone, clock } = await pair(storage);
-    await phone.run("INSERT INTO history VALUES ('1', 'x')");
-    expect((await writesFor(phone, storage)).writes).toBe(1);
-
-    const solo = pretendStorage({ sharedLimit: true });
-    const alone = await notesDevice("alone", solo, await newCode(), clock);
-    await alone.sync.round({ save: true });
-    await alone.run("INSERT INTO history VALUES ('1', 'x')");
-    expect((await writesFor(alone, solo, true)).writes).toBe(1);
-  });
-
-  it("waits again once the other device is resting", async () => {
-    const storage = pretendStorage({ sharedLimit: true });
-    const { phone, clock } = await pair(storage);
-    clock.time += 4 * 24 * 60 * MINUTE;
-    await phone.sync.round({ save: true });
-    await phone.run("INSERT INTO history VALUES ('1', 'x')");
-    expect((await writesFor(phone, storage)).writes).toBe(0);
+    expect(first.status.isWaiting).toBe(false);
+    clock.time += 10 * MINUTE;
+    expect((await writesFor(laptop, storage)).writes).toBe(1);
+    expect((await writesFor(laptop, storage)).writes).toBe(0);
   });
 });
 
 describe("when something is wrong", () => {
-  async function refusing(code: "denied" | "busy") {
+  async function refusing(code: "denied") {
     const delays: number[] = [];
     const storage = pretendStorage();
     const phone = await notesDevice("phone", storage, await newCode(), undefined, {
@@ -378,13 +326,55 @@ describe("when something is wrong", () => {
     expect(await phone.sync.round({ save: true })).toMatchObject({ state: "ready" });
   });
 
-  it("waits longer after each refusal, up to five minutes", async () => {
-    const { phone, delays, storage } = await refusing("busy");
-    for (let i = 0; i < 9; i++) {
-      expect(await phone.sync.round()).toMatchObject({ state: "problem", reason: "busy" });
+  /** How long this device waited before each of its next tries. */
+  async function waits(code: "offline" | "busy", wakesAt = -1) {
+    const storage = pretendStorage();
+    const clock = { time: 1_000_000 };
+    const delays: number[] = [];
+    let run = () => {};
+    const phone = await notesDevice("phone", storage, await newCode(), clock, {
+      setTimer: (ms, work) => {
+        delays.push(ms);
+        run = work;
+        return () => {};
+      },
+    });
+    storage.list = () => Promise.reject(new StorageError(code, "No"));
+    await phone.sync.round();
+    for (let i = 0; i < 8; i++) {
+      clock.time += delays.at(-1) ?? 0;
+      if (i === wakesAt) phone.sync.wake();
+      run();
+      await phone.sync.settled();
+      expect(phone.sync.status()).toMatchObject({ state: "problem", reason: code });
     }
-    expect(delays[0]).toBe(5_000);
     expect(storage.writes).toBe(0);
+    return delays;
+  }
+
+  it("waits longer after each failure, up to five minutes", async () => {
+    expect(await waits("offline")).toEqual(
+      [5, 10, 20, 40, 80, 160, 300, 300, 300].map((seconds) => seconds * 1000),
+    );
+  });
+
+  it("starts with short waits again when the internet is back", async () => {
+    expect(await waits("offline", 4)).toEqual(
+      [5, 10, 20, 40, 80, 5, 10, 20, 40].map((seconds) => seconds * 1000),
+    );
+  });
+
+  it("gives a busy service its break, also when the internet is back", async () => {
+    expect((await waits("busy", 4)).at(5)).toBeGreaterThanOrEqual(150_000);
+  });
+
+  it("waits longer when the service is busy, and not as long as every other device", async () => {
+    const delays = await waits("busy");
+    [30, 60, 120, 240, 300, 300, 300, 300, 300].forEach((most, i) => {
+      expect(delays[i]).toBeLessThanOrEqual(most * 1000);
+      expect(delays[i]).toBeGreaterThanOrEqual(most * 500);
+    });
+    expect(new Set(delays.slice(4)).size).toBeGreaterThan(1);
   });
 
   it("keeps changes waiting while storage is full", async () => {
@@ -462,7 +452,7 @@ describe("the pretend storage", () => {
 });
 
 describe("what a round is doing", () => {
-  it("is told while it saves, and while a device is removed", async () => {
+  it("is told while it saves, and while everyone moves to a new code", async () => {
     const steps: string[] = [];
     const storage = pretendStorage();
     const code = await newCode();
@@ -485,22 +475,178 @@ describe("what a round is doing", () => {
     steps.length = 0;
     const laptop = await notesDevice("laptop", storage, code);
     await laptop.sync.round();
-    const [asked] = await phone.sync.devices();
-    await phone.sync.removeDevice(asked?.id ?? "device-laptop");
+    await phone.sync.moveOn();
     expect(steps.find((step) => step.startsWith("removing:"))).toBeDefined();
   });
 });
 
 describe("a device that joins", () => {
-  it("shows in the status until it is allowed, so a screen looks again", async () => {
+  it("knows that the first one is still storing its things, and finds it afterwards", async () => {
+    const storage = pretendStorage();
+    const code = await newCode();
+    const laptop = await notesDevice("laptop", storage, code);
+    await laptop.sync.setUp("laptop", { isJoining: true });
+    expect(await laptop.sync.round()).toMatchObject({ isFirstRound: true });
+
+    const phone = await notesDevice("phone", storage, code);
+    await write(phone, "a");
+    await phone.sync.round();
+    expect((await laptop.sync.round()).isFirstRound).toBeUndefined();
+    expect(await laptop.content()).toBe(await phone.content());
+    await phone.sync.round();
+    expect(await phone.sync.devices()).toMatchObject([{ name: "laptop" }]);
+  });
+
+  it("is read by the others at once", async () => {
     const storage = pretendStorage();
     const code = await newCode();
     const phone = await notesDevice("phone", storage, code);
     await phone.sync.round();
     const laptop = await notesDevice("laptop", storage, code);
+    await write(laptop, "a");
     await laptop.sync.round();
-    expect((await phone.sync.round()).unallowed).toBe(1);
-    const [asked] = await phone.sync.devices();
-    expect((await phone.sync.allow(asked?.id ?? "")).unallowed).toBeUndefined();
+    await phone.sync.round();
+    expect(await phone.content()).toBe(await laptop.content());
+  });
+});
+
+describe("files", () => {
+  /** A storage whose files answer only when `open` is called. */
+  function held(storage: PretendStorage, what: "read" | "write") {
+    let open = () => {};
+    const shut = new Promise<void>((done) => {
+      open = done;
+    });
+    const call = storage[what].bind(storage) as (...args: unknown[]) => Promise<never>;
+    Object.assign(storage, {
+      [what]: async (path: string, ...rest: unknown[]) => {
+        if (path.includes("/files/")) await shut;
+        return call(path, ...rest);
+      },
+    });
+    return () => open();
+  }
+
+  async function many(device: NotesDevice, count = 20) {
+    for (let i = 0; i < count; i++) await write(device, `n${i}`);
+  }
+
+  it("don't hold up the text that uses them when there are many", async () => {
+    const storage = pretendStorage();
+    const code = await newCode();
+    const phone = await notesDevice("phone", storage, code);
+    const laptop = await notesDevice("laptop", storage, code);
+    await many(phone);
+    const open = held(storage, "write");
+    expect(await phone.sync.round({ files: false })).toMatchObject({ isWaiting: true });
+    await laptop.sync.round({ files: false });
+    expect(await laptop.content()).toBe(await phone.content());
+    expect(laptop.files.size).toBe(0);
+
+    open();
+    await phone.sync.settled();
+    expect(phone.sync.status().isWaiting).toBe(false);
+  });
+
+  it("go along with the change when there are few", async () => {
+    const { phone, storage } = await pair();
+    await write(phone, "a");
+    const paths: string[] = [];
+    const original = storage.write;
+    storage.write = (path, bytes) => {
+      paths.push(path.includes("/files/") ? "file" : "text");
+      return original(path, bytes);
+    };
+    await phone.sync.round({ files: false });
+    expect(paths).toEqual(["file", "text"]);
+  });
+
+  it("move several at a time", async () => {
+    const storage = pretendStorage();
+    const phone = await notesDevice("phone", storage, await newCode());
+    await many(phone);
+    let waiting = 0;
+    let open = () => {};
+    const four = new Promise<void>((done) => {
+      open = done;
+    });
+    const original = storage.write;
+    storage.write = async (path, bytes) => {
+      if (path.includes("/files/")) {
+        waiting += 1;
+        // The first ones finish only when four are under way.
+        if (waiting === 4) open();
+        await four;
+      }
+      return original(path, bytes);
+    };
+    expect(await phone.sync.round()).toMatchObject({ isWaiting: false });
+  });
+
+  it("that fail don't keep screens from hearing what arrived", async () => {
+    const { phone, storage, code } = await pair();
+    await write(phone, "a");
+    await phone.sync.round();
+    const heard: string[] = [];
+    const tablet = await notesDevice("tablet", storage, code, undefined, {
+      onChange: (items) => heard.push(...items),
+    });
+    const original = storage.read;
+    storage.read = async (path, tag) => {
+      if (path.includes("/files/")) throw new StorageError("busy", "Slow down");
+      return original(path, tag);
+    };
+    expect(await tablet.sync.round()).toMatchObject({ state: "problem", reason: "busy" });
+    expect(heard).toContain("note:a");
+    storage.read = original;
+    expect(await tablet.sync.round({ save: true })).toMatchObject({ state: "ready" });
+    expect(tablet.files.size).toBe(1);
+  });
+
+  it("that no device has don't leave sync loading for ever", async () => {
+    const { phone, laptop, clock } = await pair();
+    await write(phone, "a");
+    phone.files.clear();
+    for (let i = 0; i < 4; i++) {
+      await phone.sync.round();
+      await laptop.sync.round();
+      clock.time += 60 * 60_000;
+    }
+    expect(laptop.sync.status()).toMatchObject({ state: "ready" });
+  });
+
+  it("that went missing are stored again by whoever has them", async () => {
+    const { phone, laptop, storage, clock } = await pair();
+    await write(phone, "a");
+    await phone.sync.round();
+    for (const path of storage.files.keys()) {
+      if (path.includes("/files/")) storage.files.delete(path);
+    }
+    for (let i = 0; i < 5; i++) {
+      await laptop.sync.round();
+      await phone.sync.round();
+      clock.time += 60 * 60_000;
+    }
+    expect(laptop.files.size).toBe(1);
+  });
+});
+
+describe("a screen", () => {
+  it("doesn't wait for a round to hear the questions", async () => {
+    const storage = pretendStorage();
+    const phone = await notesDevice("phone", storage, await newCode());
+    let open = () => {};
+    const shut = new Promise<void>((done) => {
+      open = done;
+    });
+    const original = storage.write;
+    storage.write = async (path, bytes) => {
+      await shut;
+      return original(path, bytes);
+    };
+    const round = phone.sync.round();
+    expect(await phone.sync.questions()).toEqual([]);
+    open();
+    await round;
   });
 });

@@ -16,8 +16,8 @@ Encrypted sync for SQLite apps. Public and MIT licensed.
 `recording.ts` and `triggers.ts` note what changed, `pack.ts` turns it into changes, `folder.ts` and `files.ts` write them, `read.ts` and `apply.ts` take in the others', `questions.ts` asks the user and applies the answer, and `sync.ts` runs these one round at a time.
 
 - **A missing, damaged or old file says nothing.** It is tried again, and never counts as a delete.
-- **A file is stored before the change that uses it.**
-- **A crash at any point loses nothing:** local state moves on only after storage was written.
+- **Changes don't wait for files**, and a file that can't be stored has its own retry, so it never makes a round list again. Files move beside them, several at a time. A few small ones go first; otherwise a change can arrive before its file, which stays wanted until someone has stored it.
+- **A crash at any point loses nothing:** local state moves on only after storage was written. A number that no stored file holds is never kept, because readers stop at a gap.
 - **`base` leaves out a row only when its writer has a folder of its own in the storage** and wasn't removed.
 - **Nothing is half applied.** A table or column the app doesn't know keeps the change waiting for an update, and a row waits for the row it points at.
 - **A removed device can still read the old space**, so nothing is written there once it is marked as moved.
@@ -26,9 +26,10 @@ Encrypted sync for SQLite apps. Public and MIT licensed.
 
 `relay/client.ts` keeps the connection to a room, and `relay/live.ts` holds what devices say through it. The folder `relay/` at the top is the server: it needs nothing outside itself, because Cloudflare's deploy button copies only that folder.
 
-- **The relay is only a shortcut.** Everything still arrives through storage without it.
-- **A device serves only devices a person allowed**, and every message is encrypted with the code's key.
-- **`passphrase.ts` is the only place a code is locked with a passphrase.** It is NFKC-normalised and trimmed, the rounds are written into the bytes and capped on reading, and a wrong passphrase throws `PassphraseError`, never garbage.
+- **The relay is only a shortcut.** A change is saved to storage first, then sent. It never fills a new device, carries files or is waited for.
+- **Whoever can read the storage and open the code is in.** There is no step to allow a device. `allowed` is still written for versions before 0.4. Every message is encrypted with the code's key.
+- **A shared limit is spent carefully.** Between full listings a device asks only about the files it knows. After a `busy` answer it waits a random part of the time, and doesn't list again.
+- **`passphrase.ts` is the only place a code is locked with a passphrase**, or written without one. A passphrase is NFKC-normalised and trimmed, the rounds are written into the bytes and capped on reading, and a wrong passphrase throws `PassphraseError`, never garbage.
 - **The Drive adapter keeps the folder in memory and reads its change feed.** A listing never answers "same" for a read; only a fresh check does. A name missing from a listing under 30 seconds old is created without a lookup.
 - **The room's name needs the storage too** (a random file there), so that someone with only the code can't listen.
 - **`relay/src/messages.ts` and `src/relay/messages.ts` are the same file.** A test compares them.
